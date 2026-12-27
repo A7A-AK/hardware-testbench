@@ -12,6 +12,8 @@ interface MonitorTabProps {
   onButtonChange: (partId: string, pressed: boolean) => void;
   onPotChange: (partId: string, pos: number) => void;
   onSensorChange: (partId: string, key: string, value: number) => void;
+  onResetBoard: (boardId: string) => void;
+  onToggleSupply: (partId: string) => void;
 }
 
 export const MonitorTab: React.FC<MonitorTabProps> = ({
@@ -24,9 +26,13 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
   onButtonChange,
   onPotChange,
   onSensorChange,
+  onResetBoard,
+  onToggleSupply,
 }) => {
   const [boardFilter, setBoardFilter] = useState<string>("all");
+  const [holdingButtonId, setHoldingButtonId] = useState<string | null>(null);
   const boards = useMemo(() => parts.filter((p) => isBoardType(p.type)), [parts]);
+  const supplies = useMemo(() => parts.filter((p) => p.type === "dc-supply"), [parts]);
   const buttons = useMemo(() => parts.filter((p) => p.type === "push-button"), [parts]);
   const pots = useMemo(() => parts.filter((p) => p.type === "potentiometer"), [parts]);
   const ultrasonics = useMemo(() => parts.filter((p) => p.type === "hc-sr04"), [parts]);
@@ -105,6 +111,42 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
         </div>
       )}
 
+      {(boards.length > 0 || supplies.length > 0) && (
+        <div className="panel-card">
+          <div className="panel-title">Board Reset &amp; Power Controls</div>
+          {boards.map((b) => (
+            <div key={b.id} className="row-between" style={{ fontSize: 12 }}>
+              <span>{b.label}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!running}
+                onClick={() => onResetBoard(b.id)}
+              >
+                Reset
+              </button>
+            </div>
+          ))}
+          {supplies.map((s) => {
+            const on = sim?.supplyEnabled[s.id] ?? s.params.enabled !== false;
+            return (
+              <div key={s.id} className="row-between" style={{ fontSize: 12 }}>
+                <span>
+                  {s.label} <span className="mono muted">({Number(s.params.voltage ?? 5)}V)</span>
+                </span>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${on ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => onToggleSupply(s.id)}
+                >
+                  {on ? "Output ON" : "Output OFF"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {buttons.length > 0 && (
         <div className="panel-card">
           <div className="panel-title">Push Buttons</div>
@@ -118,9 +160,22 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
                     type="button"
                     className={`btn btn-sm ${pressed ? "btn-primary" : "btn-secondary"}`}
                     disabled={!running}
-                    onPointerDown={() => onButtonChange(btn.id, true)}
-                    onPointerUp={() => onButtonChange(btn.id, false)}
-                    onPointerLeave={() => pressed && onButtonChange(btn.id, false)}
+                    onPointerDown={() => {
+                      setHoldingButtonId(btn.id);
+                      onButtonChange(btn.id, true);
+                    }}
+                    onPointerUp={() => {
+                      if (holdingButtonId === btn.id) {
+                        setHoldingButtonId(null);
+                        onButtonChange(btn.id, false);
+                      }
+                    }}
+                    onPointerLeave={() => {
+                      if (holdingButtonId === btn.id) {
+                        setHoldingButtonId(null);
+                        onButtonChange(btn.id, false);
+                      }
+                    }}
                   >
                     Hold
                   </button>
@@ -128,7 +183,10 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     disabled={!running}
-                    onClick={() => onButtonChange(btn.id, !pressed)}
+                    onClick={() => {
+                      setHoldingButtonId(null);
+                      onButtonChange(btn.id, !pressed);
+                    }}
                   >
                     {pressed ? "Release" : "Latch"}
                   </button>

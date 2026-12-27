@@ -182,4 +182,40 @@ describe("DC nodal solver and ERC", () => {
     };
     expect(evaluateCircuit(isolatedPin).diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
   });
+
+  test("models DC supply power toggle, current-limit foldback, and resistor power dissipation", () => {
+    // 1. DC supply disabled -> 0V output and unpowered load
+    const offProj: CircuitProject = {
+      version: 1,
+      name: "PsuOff",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "PSU", x: 0, z: 0, rotationY: 0, params: { voltage: 5, maxCurrentMa: 1000, enabled: false }, sketch: "" },
+        { id: "r1", type: "resistor", label: "R1", x: 3, z: 0, rotationY: 0, params: { ohms: 100 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "r1:A", color: "#ef4444" },
+        { id: "w2", from: "r1:B", to: "psu:GND", color: "#262930" },
+      ],
+    };
+    const offReport = evaluateCircuit(offProj);
+    expect(offReport.componentStates["psu"]?.powered).toBe(false);
+    expect(offReport.pinVoltages["psu:VCC"] ?? 0).toBeCloseTo(0, 2);
+
+    // 2. Resistor dissipating 5V^2 / 50 ohm = 500 mW (> 250 mW rated) & PSU current limit overload (100 mA > 50 mA limit)
+    const hotProj: CircuitProject = {
+      version: 1,
+      name: "HotResistorAndCC",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "PSU", x: 0, z: 0, rotationY: 0, params: { voltage: 5, maxCurrentMa: 50, enabled: true }, sketch: "" },
+        { id: "r1", type: "resistor", label: "R1", x: 3, z: 0, rotationY: 0, params: { ohms: 50 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "r1:A", color: "#ef4444" },
+        { id: "w2", from: "r1:B", to: "psu:GND", color: "#262930" },
+      ],
+    };
+    const hotReport = evaluateCircuit(hotProj);
+    expect(hotReport.componentStates["r1"]?.powerMw ?? 0).toBeGreaterThan(250);
+    expect(hotReport.componentStates["psu"]?.overloaded).toBe(true);
+  });
 });

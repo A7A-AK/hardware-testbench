@@ -35,6 +35,8 @@ export class SimulationRunner {
   private running = false;
   private startTimeMs = 0;
   private abortController: AbortController | null = null;
+  private boardAbortControllers = new Map<string, AbortController>();
+  private boardFactories = new Map<string, ReturnType<typeof compileTranspiledSketch>>();
   private wirelessHub = new VirtualWirelessHub();
   private hubUnsub: (() => void) | null = null;
 
@@ -44,6 +46,9 @@ export class SimulationRunner {
   private dynamicDiagKeys = new Set<string>();
 
   private serialLogs: SerialLine[] = [];
+  private serialTxAtMs: Record<string, number> = {};
+  private hcSr04PulseAtMs: Record<string, number> = {};
+  private supplyEnabled: Record<string, boolean> = {};
   private nextSerialId = 1;
 
   private servoAngles: Record<string, number> = {};
@@ -129,6 +134,30 @@ export class SimulationRunner {
     this.scheduleNotify();
   }
 
+  setSupplyEnabled(partId: string, enabled: boolean): void {
+    this.supplyEnabled[partId] = enabled;
+    if (this.project) {
+      this.recomputeElectrical();
+      this.emitNow();
+    }
+  }
+
+  resetBoard(boardId: string): void {
+    if (!this.running || !this.project) return;
+    const board = this.project.parts.find((p) => p.id === boardId && isBoardType(p.type));
+    const factory = this.boardFactories.get(boardId);
+    if (!board || !factory) return;
+
+    this.boardAbortControllers.get(boardId)?.abort();
+    const ctrl = new AbortController();
+    this.boardAbortControllers.set(boardId, ctrl);
+    this.boardPinStates[boardId] = {};
+    this.recomputeElectrical();
+    this.boardStatus[boardId] = { boardId, state: "running", errors: [], warnings: [] };
+    void this.runBoard(board, factory, ctrl.signal);
+    this.emitNow();
+  }
+
   private recomputeElectrical(): void {
     if (!this.project) return;
     this.currentNetlist = buildNetlist(this.project, this.pressedButtons);
@@ -136,6 +165,7 @@ export class SimulationRunner {
       boardPinStates: this.boardPinStates,
       closedButtons: this.pressedButtons,
       potPositions: this.potPositions,
+      supplyEnabled: this.supplyEnabled,
       clampShorts: true,
       radioActivity: this.wirelessHub.getRadioActivity(),
       includeStaticSensorOutputs: true,
@@ -186,6 +216,10 @@ export class SimulationRunner {
     this.dynamicDiagnostics = [];
     this.dynamicDiagKeys.clear();
     this.serialLogs = [];
+    this.serialTxAtMs = {};
+    this.hcSr04PulseAtMs = {};
+    this.supplyEnabled = {};
+    this.boardFactories.clear();
     this.servoAngles = {};
     this.buzzerFreqHz = {};
     this.oledBuffers = {};
@@ -197,6 +231,8 @@ export class SimulationRunner {
     for (const part of this.project.parts) {
       if (part.type === "potentiometer") {
         this.potPositions[part.id] = Number(part.params.position ?? 0.5);
+      } else if (part.type === "dc-supply") {
+        this.supplyEnabled[part.id] = part.params.enabled !== false;
       } else if (part.type === "servo-sg90") {
         this.servoAngles[part.id] = Number(part.params.angle ?? 90);
       } else if (part.type === "buzzer") {
@@ -268,10 +304,13 @@ export class SimulationRunner {
     this.running = true;
     this.startTimeMs = performance.now();
     this.abortController = new AbortController();
-    const signal = this.abortController.signal;
+    this.boardAbortControllers.clear();
 
     for (const { board, factory } of compiledBoards) {
-      void this.runBoard(board, factory, signal);
+      this.boardFactories.set(board.id, factory);
+      const ctrl = new AbortController();
+      this.boardAbortControllers.set(board.id, ctrl);
+      void this.runBoard(board, factory, ctrl.signal);
     }
 
     this.emitNow();
@@ -280,6 +319,10 @@ export class SimulationRunner {
 
   stop(): void {
     this.running = false;
+    for (const ctrl of this.boardAbortControllers.values()) {
+      ctrl.abort();
+    }
+    this.boardAbortControllers.clear();
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -414,6 +457,7 @@ export class SimulationRunner {
 
     const appendSerial = (text: string, newline: boolean) => {
       const str = String(text);
+      this.serialTxAtMs[board.id] = performance.now();
       if (!newline && this.serialLogs.length > 0 && this.serialLogs[this.serialLogs.length - 1]!.boardId === board.id && !this.serialLogs[this.serialLogs.length - 1]!.text.endsWith("\n")) {
         this.serialLogs[this.serialLogs.length - 1]!.text += str;
       } else {
@@ -486,8 +530,10 @@ export class SimulationRunner {
       st.toneFreqHz = undefined;
       if (high === 1) {
         // Detect HC-SR04 TRIG pulse
+        const now = performance.now();
         for (const us of findPartsOnNet(pinId, "hc-sr04", "TRIG")) {
           this.hcSr04Triggered.add(us.id);
+          this.hcSr04PulseAtMs[us.id] = now;
         }
       }
       this.recomputeElectrical();
@@ -971,12 +1017,20 @@ export class SimulationRunner {
   getSnapshot(): SimulationSnapshot {
     const pressedObj: Record<string, boolean> = {};
     for (const id of this.pressedButtons) pressedObj[id] = true;
+    const sensorDistances: Record<string, number> = {};
+    for (const [id, vals] of Object.entries(this.sensorValues)) {
+      if (typeof vals.distanceCm === "number") sensorDistances[id] = vals.distanceCm;
+    }
     return {
       running: this.running,
       elapsedMs: this.running ? Math.round(performance.now() - this.startTimeMs) : 0,
       boardPinStates: structuredClone(this.boardPinStates),
       boardStatus: structuredClone(this.boardStatus),
       serialLogs: [...this.serialLogs],
+      serialTxAtMs: { ...this.serialTxAtMs },
+      hcSr04PulseAtMs: { ...this.hcSr04PulseAtMs },
+      sensorDistances,
+      supplyEnabled: { ...this.supplyEnabled },
       servoAngles: { ...this.servoAngles },
       buzzerFreqHz: { ...this.buzzerFreqHz },
       oledBuffers: { ...this.oledBuffers },

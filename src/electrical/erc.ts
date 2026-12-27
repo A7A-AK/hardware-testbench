@@ -345,13 +345,53 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
       continue;
     }
 
-    if (part.type === "dc-supply") {
-      const currentMa = sol.supplyCurrentsMa.get(part.id) ?? 0;
+    if (part.type === "resistor") {
+      const ohms = Math.max(0.1, Number(part.params.ohms ?? 220));
+      const aNet = graph.pinToNet.get(pinKey(part.id, "A"))!;
+      const bNet = graph.pinToNet.get(pinKey(part.id, "B"))!;
+      const va = sol.netVoltages.get(aNet);
+      const vb = sol.netVoltages.get(bNet);
+      const aDom = sol.netGroundDomain.get(aNet);
+      const bDom = sol.netGroundDomain.get(bNet);
+      let currentMa = 0;
+      let powerMw = 0;
+      if (va !== null && va !== undefined && vb !== null && vb !== undefined && aDom && aDom === bDom) {
+        const dv = Math.abs(va - vb);
+        currentMa = (dv / ohms) * 1000;
+        powerMw = ((dv * dv) / ohms) * 1000;
+      }
       componentStates[part.id] = {
         partId: part.id,
-        powered: true,
-        vccVoltage: Number(part.params.voltage ?? 5),
-        currentMa,
+        powered: currentMa > 0.05,
+        currentMa: Number(currentMa.toFixed(2)),
+        powerMw: Number(powerMw.toFixed(1)),
+        overloaded: powerMw > 250,
+      };
+      continue;
+    }
+
+    if (part.type === "dc-supply") {
+      const enabled = options.supplyEnabled?.[part.id] ?? part.params.enabled !== false;
+      const maxCurrentMa = Math.max(10, Number(part.params.maxCurrentMa ?? 1000));
+      const currentMa = enabled ? sol.supplyCurrentsMa.get(part.id) ?? 0 : 0;
+      const overloaded = enabled && currentMa > maxCurrentMa;
+      if (overloaded) {
+        pushDiag(
+          "warning",
+          "BOARD_CURRENT_LIMIT",
+          `${part.label} current limit reached (${currentMa.toFixed(0)} mA)`,
+          `${part.label} load draws ${currentMa.toFixed(1)} mA, exceeding its ${maxCurrentMa} mA limit (CC foldback).`,
+          "Increase the supply current limit or increase load resistance.",
+          [part.id],
+          [pinKey(part.id, "VCC")]
+        );
+      }
+      componentStates[part.id] = {
+        partId: part.id,
+        powered: enabled,
+        vccVoltage: enabled ? Number(part.params.voltage ?? 5) : 0,
+        currentMa: Number(currentMa.toFixed(1)),
+        overloaded,
       };
     }
   }

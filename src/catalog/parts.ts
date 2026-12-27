@@ -380,9 +380,9 @@ export const PART_CATALOG: Record<PartType, PartCatalogEntry> = {
     name: "DC Power Supply",
     shortName: "DC Supply",
     category: "power",
-    description: "Configurable bench DC source (3.3V, 5V, 9V, 12V) with isolated ground and load meter.",
+    description: "Configurable bench DC source (3.3V, 5V, 9V, 12V) with power switch, isolated ground, and CC load meter.",
     sizeMm: [46.0, 22.0, 34.0],
-    defaultParams: { voltage: 5, maxCurrentMa: 1000 },
+    defaultParams: { voltage: 5, maxCurrentMa: 1000, enabled: true },
     pins: [
       {
         id: "VCC",

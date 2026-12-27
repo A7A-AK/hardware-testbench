@@ -224,4 +224,48 @@ describe("Arduino transpiler and SimulationRunner", () => {
     r2.stop();
     expect(performance.now() - t1).toBeLessThan(50);
   });
+
+  test("supports live board reset via 3D Reset button, DC supply toggle, and serial TX activity tracking", async () => {
+    const proj: CircuitProject = {
+      version: 1,
+      name: "ResetAndTx",
+      parts: [
+        {
+          id: "u1",
+          type: "arduino-uno",
+          label: "Uno",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            void setup() {
+              Serial.begin(115200);
+              Serial.println("BOOT");
+            }
+            void loop() { delay(500); }
+          `,
+        },
+        { id: "psu", type: "dc-supply", label: "PSU", x: 6, z: 0, rotationY: 0, params: { voltage: 5, maxCurrentMa: 1000, enabled: true }, sketch: "" },
+      ],
+      wires: [],
+    };
+    const runner = new SimulationRunner();
+    expect(runner.start(proj).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeBoots = runner.getSnapshot().serialLogs.filter((l) => l.text.trim() === "BOOT").length;
+    expect(beforeBoots).toBe(1);
+    expect(runner.getSnapshot().serialTxAtMs["u1"] ?? 0).toBeGreaterThan(0);
+
+    // Click physical Reset button on Uno -> restarts sketch and logs BOOT a second time
+    runner.resetBoard("u1");
+    await new Promise((r) => setTimeout(r, 40));
+    const afterBoots = runner.getSnapshot().serialLogs.filter((l) => l.text.trim() === "BOOT").length;
+    expect(afterBoots).toBe(2);
+
+    // Toggle DC supply power off live during simulation
+    runner.setSupplyEnabled("psu", false);
+    expect(runner.getSnapshot().electrical.componentStates["psu"]?.powered).toBe(false);
+    runner.stop();
+  });
 });

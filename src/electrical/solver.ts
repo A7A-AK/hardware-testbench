@@ -12,6 +12,7 @@ export interface SolveOptions {
   boardPinStates?: Record<string, Record<string, BoardPinState>>;
   closedButtons?: Set<string>;
   potPositions?: Record<string, number>;
+  supplyEnabled?: Record<string, boolean>;
   clampShorts?: boolean;
   radioActivity?: Record<string, RadioActivity>;
   includeStaticSensorOutputs?: boolean;
@@ -142,9 +143,25 @@ function collectSources(
 
   for (const part of project.parts) {
     if (part.type === "dc-supply") {
-      const v = Number(part.params.voltage ?? 5);
+      const enabled = options.supplyEnabled?.[part.id] ?? part.params.enabled !== false;
       const posNet = graph.pinToNet.get(pinKey(part.id, "VCC"))!;
       const gndNet = graph.pinToNet.get(pinKey(part.id, "GND"))!;
+      if (!enabled) {
+        // Off DC supply presents 0V output referenced to its own GND
+        sources.push({
+          id: `${part.id}:VCC`,
+          label: `${part.label} VCC (OFF)`,
+          kind: "power",
+          partId: part.id,
+          pinId: "VCC",
+          posNet,
+          gndNet,
+          voltage: 0,
+          sourceResistanceOhms: 0,
+        });
+        continue;
+      }
+      const v = Number(part.params.voltage ?? 5);
       sources.push({
         id: `${part.id}:VCC`,
         label: `${part.label} VCC`,

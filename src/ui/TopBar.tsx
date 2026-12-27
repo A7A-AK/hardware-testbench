@@ -15,6 +15,7 @@ interface TopBarProps {
   onOpenElectrical: () => void;
   running: boolean;
   onToggleRun: () => void;
+  onFitView: () => void;
   onSaveJson: () => void;
   onLoadJson: (raw: string) => void;
 }
@@ -30,6 +31,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenElectrical,
   running,
   onToggleRun,
+  onFitView,
   onSaveJson,
   onLoadJson,
 }) => {
@@ -112,6 +114,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onToggleRun}
         >
           {running ? "Stop" : "Run"}
+        </button>
+
+        <button type="button" className="btn btn-secondary" onClick={onFitView} title="Fit circuit in camera view">
+          Fit View
         </button>
 
         <button type="button" className="btn btn-secondary" onClick={onSaveJson}>

@@ -129,8 +129,10 @@ export interface ComponentElectricalState {
   powered: boolean;
   vccVoltage?: number;
   currentMa: number;
+  powerMw?: number;
   brightness?: number;
   burnedOut?: boolean;
+  overloaded?: boolean;
   active?: boolean;
 }
 
@@ -195,6 +197,10 @@ export interface SimulationSnapshot {
   boardPinStates: Record<string, Record<string, BoardPinState>>;
   boardStatus: Record<string, BoardRuntimeStatus>;
   serialLogs: SerialLine[];
+  serialTxAtMs: Record<string, number>;
+  hcSr04PulseAtMs: Record<string, number>;
+  sensorDistances: Record<string, number>;
+  supplyEnabled: Record<string, boolean>;
   servoAngles: Record<string, number>;
   buzzerFreqHz: Record<string, number>;
   oledBuffers: Record<string, Uint8Array>;

@@ -181,6 +181,44 @@ export const App: React.FC = () => {
     [runner]
   );
 
+  const handleResetBoard = useCallback(
+    (boardId: string) => {
+      runner.resetBoard(boardId);
+      showToast("Board reset.");
+    },
+    [runner, showToast]
+  );
+
+  const handleToggleSupply = useCallback(
+    (partId: string) => {
+      setProject((prev) => {
+        const target = prev.parts.find((p) => p.id === partId);
+        const nextEnabled = target ? target.params.enabled === false : true;
+        runner.setSupplyEnabled(partId, nextEnabled);
+        return {
+          ...prev,
+          parts: prev.parts.map((p) =>
+            p.id === partId ? { ...p, params: { ...p.params, enabled: nextEnabled } } : p
+          ),
+        };
+      });
+    },
+    [runner]
+  );
+
+  const handleSonarDistanceChange = useCallback(
+    (partId: string, distanceCm: number) => {
+      setProject((prev) => ({
+        ...prev,
+        parts: prev.parts.map((p) =>
+          p.id === partId ? { ...p, params: { ...p.params, distanceCm } } : p
+        ),
+      }));
+      runner.setSensorValues(partId, { distanceCm });
+    },
+    [runner]
+  );
+
   useEffect(() => {
     const host = viewportHostRef.current;
     if (!host) return;
@@ -201,6 +239,9 @@ export const App: React.FC = () => {
       onHoverPin: setHoverPin,
       onButtonChange: handleButtonChange,
       onPotChange: handlePotChange,
+      onResetBoard: handleResetBoard,
+      onToggleSupply: handleToggleSupply,
+      onSonarDistanceChange: handleSonarDistanceChange,
     });
     vp.mount(host);
     viewportRef.current = vp;
@@ -208,7 +249,15 @@ export const App: React.FC = () => {
       vp.dispose();
       viewportRef.current = null;
     };
-  }, [handleMovePart, handleCreateWire, handleButtonChange, handlePotChange]);
+  }, [
+    handleMovePart,
+    handleCreateWire,
+    handleButtonChange,
+    handlePotChange,
+    handleResetBoard,
+    handleToggleSupply,
+    handleSonarDistanceChange,
+  ]);
 
   // Sync project, selection, mode, and live visuals to Three.js viewport
   useEffect(() => {
@@ -345,6 +394,7 @@ export const App: React.FC = () => {
     setSelectedPartId(null);
     setSelectedWireId(null);
     setFocusedDiagId(null);
+    viewportRef.current?.focusFault(null);
     const firstBoard = parsed.project.parts.find((p) => isBoardType(p.type));
     setActiveBoardId(firstBoard?.id ?? null);
     showToast(`Loaded "${parsed.project.name}".`);
@@ -401,6 +451,7 @@ export const App: React.FC = () => {
         }}
         running={running}
         onToggleRun={handleToggleRun}
+        onFitView={() => viewportRef.current?.fitCircuit()}
         onSaveJson={handleSaveJson}
         onLoadJson={handleLoadJson}
       />
@@ -414,7 +465,7 @@ export const App: React.FC = () => {
           {running && (
             <div className="sim-lock-banner">
               <span className="status-dot ok" />
-              <span>Simulation running · Click buttons or drag potentiometers in 3D · Stop to edit</span>
+              <span>Simulation running · Click buttons, reset, PSU switch, or drag pots &amp; sonar targets in 3D</span>
             </div>
           )}
 
@@ -536,6 +587,8 @@ export const App: React.FC = () => {
                     onClearSerial={() => runner.clearSerial()}
                     onButtonChange={handleButtonChange}
                     onPotChange={handlePotChange}
+                    onResetBoard={handleResetBoard}
+                    onToggleSupply={handleToggleSupply}
                     onSensorChange={(partId, key, val) => {
                       setProject((prev) => ({
                         ...prev,

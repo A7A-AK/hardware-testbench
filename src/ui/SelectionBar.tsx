@@ -131,19 +131,54 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
         </select>
       )}
 
+      {p.type === "potentiometer" && (
+        <div className="row">
+          <span className="muted" style={{ fontSize: 11.5 }}>Total Ω</span>
+          <select
+            className="select"
+            disabled={running}
+            value={Number(p.params.ohms ?? 10000)}
+            onChange={(e) => onUpdatePartParam(p.id, "ohms", Number(e.target.value))}
+          >
+            {[1000, 5000, 10000, 50000, 100000].map((v) => (
+              <option key={v} value={v}>
+                {v / 1000} kΩ
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       {p.type === "dc-supply" && (
-        <select
-          className="select"
-          disabled={running}
-          value={Number(p.params.voltage ?? 5)}
-          onChange={(e) => onUpdatePartParam(p.id, "voltage", Number(e.target.value))}
-        >
-          {PSU_VOLTAGES.map((v) => (
-            <option key={v} value={v}>
-              {v} V DC
-            </option>
-          ))}
-        </select>
+        <div className="row">
+          <select
+            className="select"
+            disabled={running}
+            value={Number(p.params.voltage ?? 5)}
+            onChange={(e) => onUpdatePartParam(p.id, "voltage", Number(e.target.value))}
+          >
+            {PSU_VOLTAGES.map((v) => (
+              <option key={v} value={v}>
+                {v} V DC
+              </option>
+            ))}
+          </select>
+          <input
+            className="input mono"
+            style={{ width: 76 }}
+            type="number"
+            min={50}
+            max={5000}
+            step={50}
+            disabled={running}
+            title="Current limit (mA)"
+            value={Number(p.params.maxCurrentMa ?? 1000)}
+            onChange={(e) =>
+              onUpdatePartParam(p.id, "maxCurrentMa", Math.max(50, Number(e.target.value) || 1000))
+            }
+          />
+          <span className="muted mono" style={{ fontSize: 11 }}>mA</span>
+        </div>
       )}
 
       <button
