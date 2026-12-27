@@ -185,16 +185,17 @@ export class WorkbenchViewport {
 
   constructor(callbacks: ViewportCallbacks) {
     this.callbacks = callbacks;
-    this.scene.background = new THREE.Color(0x08090c);
-    this.scene.fog = new THREE.FogExp2(0x08090c, 0.012);
+    // Cool dark slate studio backdrop contrasting clearly against dark PCBs and bright components
+    this.scene.background = new THREE.Color(0x131720);
+    this.scene.fog = new THREE.FogExp2(0x131720, 0.009);
 
-    const hemi = new THREE.HemisphereLight(0xe0ecff, 0x0b0d14, 0.92);
+    // Bright, crisp 3-point + bounce workshop lighting
+    const hemi = new THREE.HemisphereLight(0xf1f5ff, 0x354052, 1.25);
     this.scene.add(hemi);
 
-    const dir = new THREE.DirectionalLight(0xffffff, 1.3);
-    dir.position.set(12, 22, 14);
+    const dir = new THREE.DirectionalLight(0xfffcf5, 1.55);
+    dir.position.set(11, 23, 14);
     dir.castShadow = true;
-    // 1024x1024 on-demand shadow map: crisp shadows with 4x lower fill cost than 2048x2048
     dir.shadow.mapSize.set(1024, 1024);
     dir.shadow.bias = -0.0005;
     dir.shadow.camera.left = -22;
@@ -203,25 +204,58 @@ export class WorkbenchViewport {
     dir.shadow.camera.bottom = -22;
     this.scene.add(dir);
 
-    const rim = new THREE.DirectionalLight(0x828fff, 0.42);
-    rim.position.set(-14, 11, -14);
+    const rim = new THREE.DirectionalLight(0x93c5fd, 0.65);
+    rim.position.set(-15, 12, -13);
     this.scene.add(rim);
 
-    const table = new THREE.Mesh(
-      new THREE.PlaneGeometry(76, 76),
-      new THREE.MeshStandardMaterial({ color: 0x0c0e13, roughness: 0.9, metalness: 0.06 })
-    );
-    table.rotation.x = -Math.PI / 2;
-    table.receiveShadow = true;
-    this.scene.add(table);
+    const frontFill = new THREE.DirectionalLight(0xe0e7ff, 0.45);
+    frontFill.position.set(0, 9, 18);
+    this.scene.add(frontFill);
 
-    const majorGrid = new THREE.GridHelper(56, 56, 0x262a36, 0x161922);
-    majorGrid.position.y = 0.005;
-    this.scene.add(majorGrid);
+    // Outer workbench surface + high-contrast ESD anti-static silicone work mat
+    const outerDesk = new THREE.Mesh(
+      new THREE.PlaneGeometry(96, 96),
+      new THREE.MeshStandardMaterial({ color: 0x161b25, roughness: 0.92, metalness: 0.05 })
+    );
+    outerDesk.rotation.x = -Math.PI / 2;
+    outerDesk.position.y = -0.02;
+    this.scene.add(outerDesk);
+
+    const esdMat = new THREE.Mesh(
+      new THREE.BoxGeometry(38, 0.04, 26),
+      new THREE.MeshStandardMaterial({ color: 0x262f3e, roughness: 0.86, metalness: 0.04 })
+    );
+    esdMat.position.y = -0.02;
+    esdMat.receiveShadow = true;
+    this.scene.add(esdMat);
+
+    // Crisp rectangular ESD mat grid + border (stays strictly inside the mat)
+    const gridPts: number[] = [];
+    for (let x = -18; x <= 18; x += 1) {
+      gridPts.push(x, 0.008, -12, x, 0.008, 12);
+    }
+    for (let z = -12; z <= 12; z += 1) {
+      gridPts.push(-18, 0.008, z, 18, 0.008, z);
+    }
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute("position", new THREE.Float32BufferAttribute(gridPts, 3));
+    const matGrid = new THREE.LineSegments(gridGeo, new THREE.LineBasicMaterial({ color: 0x364257 }));
+    this.scene.add(matGrid);
+
+    const matBorder = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-18.5, 0.01, -12.5),
+        new THREE.Vector3(18.5, 0.01, -12.5),
+        new THREE.Vector3(18.5, 0.01, 12.5),
+        new THREE.Vector3(-18.5, 0.01, 12.5),
+      ]),
+      new THREE.LineBasicMaterial({ color: 0x52627c })
+    );
+    this.scene.add(matBorder);
 
     this.hoverHalo = new THREE.Mesh(
-      new THREE.RingGeometry(0.1, 0.18, 18),
-      new THREE.MeshBasicMaterial({ color: 0x828fff, side: THREE.DoubleSide })
+      new THREE.RingGeometry(0.11, 0.21, 20),
+      new THREE.MeshBasicMaterial({ color: 0xa5b4fc, side: THREE.DoubleSide })
     );
     this.hoverHalo.rotation.x = -Math.PI / 2;
     this.hoverHalo.visible = false;
@@ -374,6 +408,12 @@ export class WorkbenchViewport {
   setMode(mode: InteractionMode): void {
     this.mode = mode;
     if (mode !== "wire") this.cancelWire();
+    const s = mode === "wire" ? 1.25 : 1.0;
+    for (const h of this.partHandles.values()) {
+      for (const pm of h.pinMeshes.values()) {
+        pm.scale.set(s, s, s);
+      }
+    }
   }
 
   setWireColor(hex: string): void {
@@ -600,12 +640,12 @@ export class WorkbenchViewport {
       this.cachedWireMeshes.push(tube);
     }
 
-    // Single InstancedMesh for ALL DuPont wire boots (1 draw call instead of 2*N)
+    // Single InstancedMesh for ALL DuPont wire boots + silver crimp collars (1 draw call!)
     if (bootPositions.length > 0) {
       const inst = new THREE.InstancedMesh(DUPONT_GEO, DUPONT_MAT, bootPositions.length);
       const dummy = new THREE.Object3D();
       bootPositions.forEach((pos, idx) => {
-        dummy.position.copy(pos);
+        dummy.position.set(pos.x, pos.y + 0.05, pos.z);
         dummy.updateMatrix();
         inst.setMatrixAt(idx, dummy.matrix);
       });
