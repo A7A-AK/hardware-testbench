@@ -295,11 +295,12 @@ export function transpileIno(
     (_m, isConst: string | undefined, name: string) => `${isConst ? "const" : "let"} ${name} `
   );
 
-  // Common Arduino String method adapters
-  body = body.replace(/(\w+(?:\.\w+)*)\.toInt\(\)/g, "parseInt($1, 10)");
-  body = body.replace(/(\w+(?:\.\w+)*)\.toFloat\(\)/g, "parseFloat($1)");
-  body = body.replace(/(\w+(?:\.\w+)*)\.length\(\)/g, "$1.length");
-  body = body.replace(/(\w+(?:\.\w+)*)\.equals\(([^)]+)\)/g, "($1 === $2)");
+  // Common Arduino String method adapters (handles chained calls like clean.substring(6).toInt() or server.arg("angle").toInt())
+  const chainExpr = "([A-Za-z_]\\w*(?:\\([^()]*\\))?(?:\\.[A-Za-z_]\\w*(?:\\([^()]*\\))?)*)";
+  body = body.replace(new RegExp(`${chainExpr}\\.toInt\\(\\)`, "g"), "parseInt($1, 10)");
+  body = body.replace(new RegExp(`${chainExpr}\\.toFloat\\(\\)`, "g"), "parseFloat($1)");
+  body = body.replace(new RegExp(`${chainExpr}\\.length\\(\\)`, "g"), "$1.length");
+  body = body.replace(new RegExp(`${chainExpr}\\.equals\\(([^)]+)\\)`, "g"), "($1 === $2)");
 
   // C-style numeric casts `(float)x`, `(int)x`, `(long)x`
   body = body.replace(/\(\s*(?:float|double|long|unsigned\s+long)\s*\)/g, "Number");
