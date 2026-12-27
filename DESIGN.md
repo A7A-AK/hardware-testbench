@@ -1,0 +1,44 @@
+---
+version: alpha
+name: Linear-design-analysis
+description: "A near-black product-focused marketing canvas built around #010102 (the deepest dark surface of any tool in this collection), light gray text (#f7f8f8), and the signature Linear lavender-blue (#5e6ad2) used as the single chromatic accent. The system reads as software-craft documentation: dense, technical, and quietly luxurious. Display type is set in the Linear custom sans (SF Pro Display fallback) at 500-700 with measured negative tracking. Cards live as charcoal panels (#0f1011) with hairline borders. The accent lavender appears on the brand mark, focus rings, and a few intentional CTAs - never decoratively."
+
+colors:
+  primary: "#5e6ad2"
+  on-primary: "#ffffff"
+  primary-hover: "#828fff"
+  primary-focus: "#5e69d1"
+  ink: "#f7f8f8"
+  ink-muted: "#d0d6e0"
+  ink-subtle: "#8a8f98"
+  ink-tertiary: "#62666d"
+  canvas: "#010102"
+  surface-1: "#0f1011"
+  surface-2: "#141516"
+  surface-3: "#18191a"
+  surface-4: "#191a1b"
+  hairline: "#23252a"
+  hairline-strong: "#34343a"
+  hairline-tertiary: "#3e3e44"
+  inverse-canvas: "#ffffff"
+  inverse-surface-1: "#f5f6f6"
+  inverse-surface-2: "#f6f7f7"
+  inverse-ink: "#000000"
+  brand-secure: "#7a7fad"
+  semantic-success: "#27a644"
+  semantic-overlay: "#000000"
+---
+
+# Linear Design System Reference (bench3d)
+
+Copied from `awesome-design-md/design-md/linear.app/DESIGN.md`.
+
+## Bench3D Application Tokens
+- Canvas: `#010102`
+- Surface ladder: `#0f1011` (surface-1) -> `#141516` (surface-2) -> `#18191a` (surface-3) -> `#191a1b` (surface-4)
+- Hairlines: `#23252a`, `#34343a`, `#3e3e44`
+- Ink: `#f7f8f8`, `#d0d6e0`, `#8a8f98`, `#62666d`
+- Primary accent: `#5e6ad2` (hover `#828fff`, focus `#5e69d1`)
+- Semantic success: `#27a644`
+- Diagnostic-only colors (Electrical Check & 3D fault highlights): error `#e5484d`, warning `#f5a623`
+- Typography: Inter / SF Pro Display / system-ui sans; JetBrains Mono / ui-monospace for code, pin labels, voltages, and serial logs.
