@@ -42,11 +42,93 @@ export function resistorColorBands(ohms: number): [string, string, string, strin
   return [DIGIT_COLORS[d1]!, DIGIT_COLORS[d2]!, DIGIT_COLORS[mult]!, GOLD];
 }
 
+// --- Shared Geometries & Materials (marked shared so disposeObject3D never frees them) ---
+function markShared<T extends { userData: Record<string, unknown> }>(obj: T): T {
+  obj.userData.shared = true;
+  return obj;
+}
+
+const SHARED_GEO = {
+  pin: markShared(new THREE.CylinderGeometry(0.052, 0.052, 0.16, 8)),
+  pinHit: markShared(new THREE.SphereGeometry(0.12, 6, 6)),
+  mountPad: markShared(new THREE.CylinderGeometry(0.18, 0.18, 0.03, 10)),
+  mountHole: markShared(new THREE.CylinderGeometry(0.1, 0.1, 0.04, 10)),
+  icLeg: markShared(new THREE.BoxGeometry(0.06, 0.22, 0.06)),
+  icspPin: markShared(new THREE.CylinderGeometry(0.035, 0.035, 0.34, 6)),
+  bbHole: markShared(new THREE.BoxGeometry(0.125, 0.055, 0.125)),
+  ledFloorGlow: markShared(new THREE.PlaneGeometry(2.4, 2.4)),
+};
+
+const SHARED_MAT = {
+  pinPower: markShared(new THREE.MeshStandardMaterial({ color: 0xe05252, metalness: 0.72, roughness: 0.28 })),
+  pinGround: markShared(new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.72, roughness: 0.28 })),
+  pinAnalog: markShared(new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.72, roughness: 0.28 })),
+  pinDefault: markShared(new THREE.MeshStandardMaterial({ color: 0xd9b86c, metalness: 0.72, roughness: 0.28 })),
+  pinHit: markShared(new THREE.MeshBasicMaterial({ visible: false })),
+  brass: markShared(new THREE.MeshStandardMaterial({ color: 0xd4a33b, metalness: 0.82, roughness: 0.26 })),
+  steel: markShared(new THREE.MeshStandardMaterial({ color: 0xd4dce6, metalness: 0.86, roughness: 0.22 })),
+  silver: markShared(new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.84, roughness: 0.25 })),
+  darkPlastic: markShared(new THREE.MeshStandardMaterial({ color: 0x14151a, roughness: 0.62 })),
+  icBody: markShared(new THREE.MeshStandardMaterial({ color: 0x14161b, roughness: 0.48 })),
+  holeDark: markShared(new THREE.MeshStandardMaterial({ color: 0x090b0f, roughness: 0.9 })),
+  bbHole: markShared(new THREE.MeshStandardMaterial({ color: 0x1b1d22, roughness: 0.78, metalness: 0.25 })),
+  whiteGear: markShared(new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.42 })),
+  hornWhite: markShared(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 })),
+  redPlastic: markShared(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.38 })),
+  meshDark: markShared(new THREE.MeshStandardMaterial({ color: 0x171b24, roughness: 0.9, metalness: 0.35 })),
+};
+
+let CACHED_RADIAL_GLOW_TEX: THREE.CanvasTexture | null = null;
+function getRadialGlowTexture(): THREE.CanvasTexture | null {
+  if (CACHED_RADIAL_GLOW_TEX) return CACHED_RADIAL_GLOW_TEX;
+  if (typeof document === "undefined") return null;
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 32);
+  grad.addColorStop(0, "rgba(255,255,255,0.9)");
+  grad.addColorStop(0.35, "rgba(255,255,255,0.35)");
+  grad.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.userData.shared = true;
+  CACHED_RADIAL_GLOW_TEX = tex;
+  return tex;
+}
+
+// Cache static procedural silkscreen textures per part type so adding/reloading parts is instant
+const STATIC_TEX_CACHE = new Map<string, THREE.CanvasTexture>();
+function getCachedCanvasTexture(
+  cacheKey: string,
+  width: number,
+  height: number,
+  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
+): THREE.CanvasTexture | null {
+  const existing = STATIC_TEX_CACHE.get(cacheKey);
+  if (existing) return existing;
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  draw(ctx, width, height);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.userData.shared = true;
+  STATIC_TEX_CACHE.set(cacheKey, tex);
+  return tex;
+}
+
 export interface PartAnimRefs {
   ledDomeMat?: THREE.MeshStandardMaterial;
   ledHaloMat?: THREE.MeshBasicMaterial;
   ledHaloMesh?: THREE.Mesh;
-  ledGlowLight?: THREE.PointLight;
+  ledFloorGlowMat?: THREE.MeshBasicMaterial;
   ledBaseColor?: number;
   ledBrightnessSpring?: SpringState;
   resistorBodyMat?: THREE.MeshStandardMaterial;
@@ -94,27 +176,8 @@ export interface PartMeshHandle {
   selectionRing: THREE.Mesh;
   faultRing: THREE.Mesh;
   anim: PartAnimRefs;
-  // Smooth transform physics (drop-in settle & smooth 90-deg rotation)
   rotSpring: SpringState;
   dropSpring: SpringState;
-}
-
-function makeCanvasTexture(
-  width: number,
-  height: number,
-  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
-): THREE.CanvasTexture | null {
-  if (typeof document === "undefined") return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  draw(ctx, width, height);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
 }
 
 function makeRingMesh(w: number, d: number, color: number, y = 0.025): THREE.Mesh {
@@ -152,56 +215,49 @@ function makeRingMesh(w: number, d: number, color: number, y = 0.025): THREE.Mes
   return mesh;
 }
 
-const PIN_GEO = new THREE.CylinderGeometry(0.052, 0.052, 0.16, 12);
-const PIN_HIT_GEO = new THREE.SphereGeometry(0.12, 8, 8);
-
 function createPinMarker(
   partId: string,
   pinId: string,
   localPos: [number, number, number],
   role: string
 ): THREE.Mesh {
-  const color =
+  const pinMat =
     role === "power"
-      ? 0xe05252
+      ? SHARED_MAT.pinPower
       : role === "ground"
-      ? 0x64748b
+      ? SHARED_MAT.pinGround
       : role === "analog"
-      ? 0xeab308
-      : 0xd9b86c;
+      ? SHARED_MAT.pinAnalog
+      : SHARED_MAT.pinDefault;
 
-  const pinMat = new THREE.MeshStandardMaterial({
-    color,
-    metalness: 0.78,
-    roughness: 0.24,
-  });
-  const mesh = new THREE.Mesh(PIN_GEO, pinMat);
+  const mesh = new THREE.Mesh(SHARED_GEO.pin, pinMat);
   mesh.position.set(localPos[0], localPos[1], localPos[2]);
   mesh.userData = { kind: "pin", partId, pinId };
 
-  const hit = new THREE.Mesh(
-    PIN_HIT_GEO,
-    new THREE.MeshBasicMaterial({ visible: false })
-  );
+  const hit = new THREE.Mesh(SHARED_GEO.pinHit, SHARED_MAT.pinHit);
   hit.userData = { kind: "pin", partId, pinId };
   mesh.add(hit);
   return mesh;
 }
 
 function addMountingHoles(group: THREE.Group, positions: Array<[number, number]>, y: number): void {
-  const padMat = new THREE.MeshStandardMaterial({ color: 0xd4a33b, metalness: 0.8, roughness: 0.3 });
-  const holeMat = new THREE.MeshStandardMaterial({ color: 0x090b0f, roughness: 0.9 });
-  for (const [x, z] of positions) {
-    const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.03, 14), padMat);
-    pad.position.set(x, y + 0.08, z);
-    const hole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.04, 14), holeMat);
-    hole.position.set(x, y + 0.085, z);
-    group.add(pad, hole);
-  }
+  const pads = new THREE.InstancedMesh(SHARED_GEO.mountPad, SHARED_MAT.brass, positions.length);
+  const holes = new THREE.InstancedMesh(SHARED_GEO.mountHole, SHARED_MAT.holeDark, positions.length);
+  const dummy = new THREE.Object3D();
+  positions.forEach(([x, z], i) => {
+    dummy.position.set(x, y + 0.08, z);
+    dummy.updateMatrix();
+    pads.setMatrixAt(i, dummy.matrix);
+    dummy.position.set(x, y + 0.085, z);
+    dummy.updateMatrix();
+    holes.setMatrixAt(i, dummy.matrix);
+  });
+  pads.instanceMatrix.needsUpdate = true;
+  holes.instanceMatrix.needsUpdate = true;
+  group.add(pads, holes);
 }
 
 export function sonarDistanceToLocalZ(distanceCm: number): number {
-  // Map 2..400 cm smoothly onto 1.2..6.8 scene units in front of HC-SR04 (-Z face)
   const clamped = Math.max(2, Math.min(400, distanceCm));
   const norm = Math.sqrt((clamped - 2) / 398);
   return -(1.25 + norm * 5.2);
@@ -228,42 +284,41 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
   const d = def.sizeMm[2] / 10;
 
   if (instance.type === "arduino-uno") {
-    const tex = makeCanvasTexture(1024, 768, (ctx, cw, ch) => {
+    const tex = getCachedCanvasTexture("uno-pcb", 512, 384, (ctx, cw, ch) => {
       ctx.fillStyle = "#0b6476";
       ctx.fillRect(0, 0, cw, ch);
-      // Subtle copper trace lines under soldermask
       ctx.strokeStyle = "#107b90";
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2;
       for (let i = 0; i < 14; i++) {
         ctx.beginPath();
-        ctx.moveTo(300 + i * 36, 95);
-        ctx.lineTo(300 + i * 36, 280);
-        ctx.lineTo(420 + i * 24, 420);
+        ctx.moveTo(150 + i * 18, 48);
+        ctx.lineTo(150 + i * 18, 140);
+        ctx.lineTo(210 + i * 12, 210);
         ctx.stroke();
       }
       ctx.strokeStyle = "#5eead4";
-      ctx.lineWidth = 5;
-      ctx.strokeRect(18, 18, cw - 36, ch - 36);
+      ctx.lineWidth = 3;
+      ctx.strokeRect(9, 9, cw - 18, ch - 18);
       ctx.fillStyle = "#f8fafc";
-      ctx.font = "bold 44px Inter, sans-serif";
-      ctx.fillText("ARDUINO", 250, 260);
-      ctx.font = "600 32px Inter, sans-serif";
+      ctx.font = "bold 22px Inter, sans-serif";
+      ctx.fillText("ARDUINO", 125, 130);
+      ctx.font = "600 16px Inter, sans-serif";
       ctx.fillStyle = "#bae6fd";
-      ctx.fillText("UNO R3", 470, 260);
-      ctx.font = "22px monospace";
+      ctx.fillText("UNO R3", 235, 130);
+      ctx.font = "11px monospace";
       ctx.fillStyle = "#e0f2fe";
-      ctx.fillText("DIGITAL (PWM ~)", 480, 128);
-      ctx.fillText("GND 13 12 11 10 9  8    7  6  5  4  3  2  1  0", 390, 96);
-      ctx.fillText("POWER", 420, ch - 120);
-      ctx.fillText("3V3 5V GND VIN", 392, ch - 86);
-      ctx.fillText("ANALOG IN", 670, ch - 120);
-      ctx.fillText("A0 A1 A2 A3 A4 A5", 660, ch - 86);
+      ctx.fillText("DIGITAL (PWM ~)", 240, 64);
+      ctx.fillText("GND 13 12 11 10 9 8   7 6 5 4 3 2 1 0", 195, 48);
+      ctx.fillText("POWER", 210, ch - 60);
+      ctx.fillText("3V3 5V GND VIN", 196, ch - 43);
+      ctx.fillText("ANALOG IN", 335, ch - 60);
+      ctx.fillText("A0 A1 A2 A3 A4 A5", 330, ch - 43);
       ctx.fillStyle = "#fef08a";
-      ctx.font = "bold 20px monospace";
-      ctx.fillText("RESET", 172, 130);
-      ctx.fillText("L", 448, 212);
-      ctx.fillText("TX", 448, 304);
-      ctx.fillText("ON", 796, 304);
+      ctx.font = "bold 10px monospace";
+      ctx.fillText("RESET", 86, 65);
+      ctx.fillText("L", 224, 106);
+      ctx.fillText("TX", 224, 152);
+      ctx.fillText("ON", 398, 152);
     });
 
     const pcb = new THREE.Mesh(
@@ -282,153 +337,114 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
 
     addMountingHoles(group, [[-2.95, -2.25], [2.95, -2.25], [-2.95, 2.25], [2.95, 2.25]], 0.12);
 
-    // Brushed Steel USB-B Connector with dark recessed slot
-    const usbShell = new THREE.Mesh(
-      new THREE.BoxGeometry(1.58, 1.02, 1.18),
-      new THREE.MeshStandardMaterial({ color: 0xd4dce6, metalness: 0.88, roughness: 0.22 })
-    );
+    const usbShell = new THREE.Mesh(new THREE.BoxGeometry(1.58, 1.02, 1.18), SHARED_MAT.steel);
     usbShell.position.set(-w / 2 + 0.55, 0.71, -1.08);
     usbShell.castShadow = true;
-    const usbPort = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.65, 0.78),
-      new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.8 })
-    );
+    const usbPort = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.65, 0.78), SHARED_MAT.holeDark);
     usbPort.position.set(-w / 2 - 0.22, 0.71, -1.08);
     group.add(usbShell, usbPort);
 
-    // Barrel DC Power Jack
-    const barrel = new THREE.Mesh(
-      new THREE.BoxGeometry(1.38, 0.96, 0.9),
-      new THREE.MeshStandardMaterial({ color: 0x16181e, roughness: 0.55 })
-    );
+    const barrel = new THREE.Mesh(new THREE.BoxGeometry(1.38, 0.96, 0.9), SHARED_MAT.darkPlastic);
     barrel.position.set(-w / 2 + 0.52, 0.68, 1.56);
     barrel.castShadow = true;
-    const barrelPin = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.08, 0.08, 0.3, 10),
-      new THREE.MeshStandardMaterial({ color: 0xd4a33b, metalness: 0.85, roughness: 0.25 })
-    );
+    const barrelPin = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.3, 8), SHARED_MAT.brass);
     barrelPin.rotation.z = Math.PI / 2;
     barrelPin.position.set(-w / 2 - 0.08, 0.68, 1.56);
     group.add(barrel, barrelPin);
 
-    // Electrolytic Capacitors + Voltage Regulator
-    const capMetalMat = new THREE.MeshStandardMaterial({ color: 0xdbe2ea, metalness: 0.85, roughness: 0.25 });
-    const capStripeMat = new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.5 });
     for (const cx of [-1.2, -0.55]) {
-      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.52, 16), capMetalMat);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.52, 12), SHARED_MAT.steel);
       cap.position.set(cx, 0.46, 1.45);
-      const capTop = new THREE.Mesh(new THREE.CylinderGeometry(0.242, 0.242, 0.14, 16, 1, false, 0, Math.PI * 0.6), capStripeMat);
-      capTop.position.set(cx, 0.62, 1.45);
-      group.add(cap, capTop);
+      group.add(cap);
     }
 
-    // 16 MHz Crystal Oscillator
-    const xtal = new THREE.Mesh(
-      new THREE.BoxGeometry(0.92, 0.24, 0.36),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.18 })
-    );
+    const xtal = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.24, 0.36), SHARED_MAT.steel);
     xtal.position.set(-1.05, 0.32, -0.15);
     group.add(xtal);
 
-    // ATmega328P DIP-28 IC with 28 silver pins
-    const ic = new THREE.Mesh(
-      new THREE.BoxGeometry(3.45, 0.3, 0.82),
-      new THREE.MeshStandardMaterial({ color: 0x14161b, roughness: 0.48 })
-    );
+    const ic = new THREE.Mesh(new THREE.BoxGeometry(3.45, 0.3, 0.82), SHARED_MAT.icBody);
     ic.position.set(1.2, 0.36, 0.85);
     ic.castShadow = true;
     group.add(ic);
 
-    const icLegMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.85, roughness: 0.25 });
+    // Instanced 28 IC legs (1 draw call instead of 28)
+    const icLegs = new THREE.InstancedMesh(SHARED_GEO.icLeg, SHARED_MAT.silver, 28);
+    const dummy = new THREE.Object3D();
+    let legIdx = 0;
     for (let i = 0; i < 14; i++) {
       const lx = 1.2 - 1.56 + i * 0.24;
       for (const lz of [0.85 - 0.46, 0.85 + 0.46]) {
-        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.22, 0.06), icLegMat);
-        leg.position.set(lx, 0.26, lz);
-        group.add(leg);
+        dummy.position.set(lx, 0.26, lz);
+        dummy.updateMatrix();
+        icLegs.setMatrixAt(legIdx++, dummy.matrix);
       }
     }
+    icLegs.instanceMatrix.needsUpdate = true;
+    group.add(icLegs);
 
-    // 2x3 ICSP Header
+    // Instanced 6 ICSP pins (1 draw call)
+    const icsp = new THREE.InstancedMesh(SHARED_GEO.icspPin, SHARED_MAT.silver, 6);
+    let pinIdx = 0;
     for (let r = 0; r < 2; r++) {
       for (let c = 0; c < 3; c++) {
-        const p = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.34, 8), icLegMat);
-        p.position.set(2.8 + r * 0.22, 0.35, -0.22 + c * 0.22);
-        group.add(p);
+        dummy.position.set(2.8 + r * 0.22, 0.35, -0.22 + c * 0.22);
+        dummy.updateMatrix();
+        icsp.setMatrixAt(pinIdx++, dummy.matrix);
       }
     }
+    icsp.instanceMatrix.needsUpdate = true;
+    group.add(icsp);
 
-    // Clickable Red Tactile Reset Button
-    const resetBase = new THREE.Mesh(
-      new THREE.BoxGeometry(0.56, 0.2, 0.46),
-      new THREE.MeshStandardMaterial({ color: 0xd1d5db, metalness: 0.75, roughness: 0.3 })
-    );
+    // Clickable Red Reset Button
+    const resetBase = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.2, 0.46), SHARED_MAT.silver);
     resetBase.position.set(-2.05, 0.28, -2.02);
-    const resetCap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.17, 0.18, 16),
-      new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.35 })
-    );
+    const resetCap = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.17, 0.18, 12), SHARED_MAT.redPlastic);
     resetCap.position.set(-2.05, 0.42, -2.02);
     resetCap.userData = { kind: "part-interactive", action: "reset-board", partId: instance.id };
     group.add(resetBase, resetCap);
     anim.resetCap = resetCap;
     anim.resetSpring = { value: 0, velocity: 0 };
 
-    // Black Female Header Strips
-    const headerMat = new THREE.MeshStandardMaterial({ color: 0x141519, roughness: 0.65 });
-    const hTop1 = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.28, 0.28), headerMat);
+    const hTop1 = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.28, 0.28), SHARED_MAT.darkPlastic);
     hTop1.position.set(0.254, 0.32, -2.35);
-    const hTop2 = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.28, 0.28), headerMat);
+    const hTop2 = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.28, 0.28), SHARED_MAT.darkPlastic);
     hTop2.position.set(2.31, 0.32, -2.35);
-    const hBot1 = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.28, 0.28), headerMat);
+    const hBot1 = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.28, 0.28), SHARED_MAT.darkPlastic);
     hBot1.position.set(0, 0.32, 2.35);
-    const hBot2 = new THREE.Mesh(new THREE.BoxGeometry(1.58, 0.28, 0.28), headerMat);
+    const hBot2 = new THREE.Mesh(new THREE.BoxGeometry(1.58, 0.28, 0.28), SHARED_MAT.darkPlastic);
     hBot2.position.set(2.06, 0.32, 2.35);
     group.add(hTop1, hTop2, hBot1, hBot2);
 
-    // SMD LEDs: ON (green), L (D13 amber), TX (amber serial activity)
-    anim.boardPwrLedMat = new THREE.MeshStandardMaterial({
-      color: 0x22c55e,
-      emissive: 0x22c55e,
-      emissiveIntensity: 0.9,
-    });
+    anim.boardPwrLedMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22c55e, emissiveIntensity: 0.9 });
     const pwrLed = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.12), anim.boardPwrLedMat);
     pwrLed.position.set(2.2, 0.24, -0.58);
 
-    anim.boardUserLedMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 0.04,
-    });
+    anim.boardUserLedMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 0.04 });
     const d13Led = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.12), anim.boardUserLedMat);
     d13Led.position.set(-0.25, 0.24, -1.42);
 
-    anim.boardTxLedMat = new THREE.MeshStandardMaterial({
-      color: 0xfbbf24,
-      emissive: 0xfbbf24,
-      emissiveIntensity: 0.04,
-    });
+    anim.boardTxLedMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xfbbf24, emissiveIntensity: 0.04 });
     const txLed = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.12), anim.boardTxLedMat);
     txLed.position.set(-0.25, 0.24, -0.65);
 
     group.add(pwrLed, d13Led, txLed);
   } else if (instance.type === "esp32-devkit") {
-    const tex = makeCanvasTexture(1024, 512, (ctx, cw, ch) => {
+    const tex = getCachedCanvasTexture("esp32-pcb", 512, 256, (ctx, cw, ch) => {
       ctx.fillStyle = "#16181e";
       ctx.fillRect(0, 0, cw, ch);
       ctx.strokeStyle = "#343742";
-      ctx.lineWidth = 6;
-      ctx.strokeRect(12, 12, cw - 24, ch - 24);
+      ctx.lineWidth = 3;
+      ctx.strokeRect(6, 6, cw - 12, ch - 12);
       ctx.fillStyle = "#f1f5f9";
-      ctx.font = "bold 32px Inter, sans-serif";
-      ctx.fillText("ESP32 DEVKIT V1", 430, 245);
-      ctx.font = "20px monospace";
+      ctx.font = "bold 16px Inter, sans-serif";
+      ctx.fillText("ESP32 DEVKIT V1", 215, 122);
+      ctx.font = "10px monospace";
       ctx.fillStyle = "#94a3b8";
-      ctx.fillText("3.3V · Wi-Fi + BLE", 448, 282);
+      ctx.fillText("3.3V · Wi-Fi + BLE", 224, 141);
       ctx.fillStyle = "#fbbf24";
-      ctx.font = "bold 18px monospace";
-      ctx.fillText("EN", 830, 145);
-      ctx.fillText("BOOT", 818, ch - 125);
+      ctx.font = "bold 10px monospace";
+      ctx.fillText("EN", 415, 72);
+      ctx.fillText("BOOT", 408, ch - 62);
     });
 
     const pcb = new THREE.Mesh(
@@ -440,27 +456,24 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     pcb.receiveShadow = true;
     group.add(pcb);
 
-    // Pin header black plastic shrouds
-    const shroudMat = new THREE.MeshStandardMaterial({ color: 0x111216, roughness: 0.7 });
-    const topShroud = new THREE.Mesh(new THREE.BoxGeometry(3.38, 0.2, 0.24), shroudMat);
+    const topShroud = new THREE.Mesh(new THREE.BoxGeometry(3.38, 0.2, 0.24), SHARED_MAT.darkPlastic);
     topShroud.position.set(0, 0.28, -1.12);
-    const botShroud = new THREE.Mesh(new THREE.BoxGeometry(3.12, 0.2, 0.24), shroudMat);
+    const botShroud = new THREE.Mesh(new THREE.BoxGeometry(3.12, 0.2, 0.24), SHARED_MAT.darkPlastic);
     botShroud.position.set(-0.127, 0.28, 1.12);
     group.add(topShroud, botShroud);
 
-    // ESP-WROOM-32 Brushed RF Shield
-    const shieldTex = makeCanvasTexture(512, 512, (ctx, cw, ch) => {
+    const shieldTex = getCachedCanvasTexture("esp32-shield", 256, 256, (ctx, cw, ch) => {
       ctx.fillStyle = "#b8c0cc";
       ctx.fillRect(0, 0, cw, ch);
       ctx.strokeStyle = "#8d96a5";
-      ctx.lineWidth = 10;
-      ctx.strokeRect(18, 18, cw - 36, ch - 36);
+      ctx.lineWidth = 5;
+      ctx.strokeRect(9, 9, cw - 18, ch - 18);
       ctx.fillStyle = "#1e293b";
-      ctx.font = "bold 46px Inter, sans-serif";
-      ctx.fillText("ESP-WROOM-32", 68, 232);
-      ctx.font = "28px monospace";
+      ctx.font = "bold 23px Inter, sans-serif";
+      ctx.fillText("ESP-WROOM-32", 34, 116);
+      ctx.font = "14px monospace";
       ctx.fillStyle = "#334155";
-      ctx.fillText("Wi-Fi · Bluetooth", 98, 296);
+      ctx.fillText("Wi-Fi · Bluetooth", 49, 148);
     });
     const shield = new THREE.Mesh(
       new THREE.BoxGeometry(1.78, 0.36, 1.84),
@@ -475,11 +488,7 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     shield.castShadow = true;
     group.add(shield);
 
-    // Detailed Gold Meander PCB Antenna + 2 expanding RF wave rings
-    const antSub = new THREE.Mesh(
-      new THREE.BoxGeometry(0.76, 0.04, 1.8),
-      new THREE.MeshStandardMaterial({ color: 0x101217, roughness: 0.5 })
-    );
+    const antSub = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.04, 1.8), SHARED_MAT.holeDark);
     antSub.position.set(-2.3, 0.23, 0);
     group.add(antSub);
 
@@ -490,7 +499,6 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       metalness: 0.72,
       roughness: 0.24,
     });
-    // Meander trace bars
     for (let i = 0; i < 4; i++) {
       const bar = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.05, 0.12), anim.antennaGlowMat);
       bar.position.set(-2.3, 0.26, -0.62 + i * 0.41);
@@ -503,7 +511,7 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     anim.rfRings = [];
     for (let i = 0; i < 2; i++) {
       const rfRing = new THREE.Mesh(
-        new THREE.RingGeometry(0.32, 0.42, 28),
+        new THREE.RingGeometry(0.32, 0.42, 20),
         new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0, side: THREE.DoubleSide })
       );
       rfRing.rotation.x = -Math.PI / 2;
@@ -512,108 +520,69 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       anim.rfRings.push(rfRing);
     }
 
-    // CP2102 UART IC & AMS1117 Regulator
-    const uart = new THREE.Mesh(
-      new THREE.BoxGeometry(0.54, 0.14, 0.54),
-      new THREE.MeshStandardMaterial({ color: 0x111216, roughness: 0.45 })
-    );
+    const uart = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.14, 0.54), SHARED_MAT.icBody);
     uart.position.set(1.15, 0.27, 0);
-    const reg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.45, 0.16, 0.62),
-      new THREE.MeshStandardMaterial({ color: 0x18191f, roughness: 0.5 })
-    );
+    const reg = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.16, 0.62), SHARED_MAT.darkPlastic);
     reg.position.set(0.35, 0.28, 0.45);
-    group.add(uart, reg);
-
-    // Micro-USB Shell
-    const usb = new THREE.Mesh(
-      new THREE.BoxGeometry(0.68, 0.28, 0.82),
-      new THREE.MeshStandardMaterial({ color: 0xd4dce6, metalness: 0.88, roughness: 0.22 })
-    );
+    const usb = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.28, 0.82), SHARED_MAT.steel);
     usb.position.set(w / 2 - 0.16, 0.34, 0);
-    group.add(usb);
+    group.add(uart, reg, usb);
 
-    // Clickable EN (Reset) & BOOT Tactile Switches
-    const swMetal = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.78, roughness: 0.28 });
-    const swBtn = new THREE.MeshStandardMaterial({ color: 0x111216, roughness: 0.4 });
-    const enBase = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 0.32), swMetal);
+    const enBase = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 0.32), SHARED_MAT.silver);
     enBase.position.set(2.05, 0.28, -0.64);
-    const enCap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.14, 14), swBtn);
+    const enCap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.14, 10), SHARED_MAT.darkPlastic);
     enCap.position.set(2.05, 0.39, -0.64);
     enCap.userData = { kind: "part-interactive", action: "reset-board", partId: instance.id };
     anim.resetCap = enCap;
     anim.resetSpring = { value: 0, velocity: 0 };
 
-    const bootBase = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 0.32), swMetal);
+    const bootBase = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.16, 0.32), SHARED_MAT.silver);
     bootBase.position.set(2.05, 0.28, 0.64);
-    const bootCap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.14, 14), swBtn);
+    const bootCap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.14, 10), SHARED_MAT.darkPlastic);
     bootCap.position.set(2.05, 0.39, 0.64);
     group.add(enBase, enCap, bootBase, bootCap);
 
-    // SMD LEDs: Red PWR, Blue GPIO2, White TX
-    anim.boardPwrLedMat = new THREE.MeshStandardMaterial({
-      color: 0xef4444,
-      emissive: 0xef4444,
-      emissiveIntensity: 0.8,
-    });
+    anim.boardPwrLedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 0.8 });
     const pwrLed = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.09, 0.12), anim.boardPwrLedMat);
     pwrLed.position.set(1.62, 0.25, 0.46);
 
-    anim.boardUserLedMat = new THREE.MeshStandardMaterial({
-      color: 0x3b82f6,
-      emissive: 0x3b82f6,
-      emissiveIntensity: 0.05,
-    });
+    anim.boardUserLedMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, emissive: 0x3b82f6, emissiveIntensity: 0.05 });
     const gpio2Led = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.09, 0.12), anim.boardUserLedMat);
     gpio2Led.position.set(1.62, 0.25, -0.46);
 
-    anim.boardTxLedMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      emissive: 0x38bdf8,
-      emissiveIntensity: 0.04,
-    });
+    anim.boardTxLedMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, emissive: 0x38bdf8, emissiveIntensity: 0.04 });
     const txLed = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.08, 0.1), anim.boardTxLedMat);
     txLed.position.set(1.52, 0.25, 0);
     group.add(pwrLed, gpio2Led, txLed);
   } else if (instance.type === "breadboard-half") {
-    const tex = makeCanvasTexture(1024, 680, (ctx, cw, ch) => {
+    const tex = getCachedCanvasTexture("breadboard-half", 512, 340, (ctx, cw, ch) => {
       ctx.fillStyle = "#efeee9";
       ctx.fillRect(0, 0, cw, ch);
-      // Outer subtle bevel border
       ctx.strokeStyle = "#d5d3cb";
-      ctx.lineWidth = 8;
-      ctx.strokeRect(4, 4, cw - 8, ch - 8);
-      // Power rail stripes + polarity symbols
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, cw - 4, ch - 4);
       ctx.fillStyle = "#2563eb";
-      ctx.fillRect(46, 32, cw - 92, 8);
-      ctx.fillRect(46, ch - 40, cw - 92, 8);
+      ctx.fillRect(23, 16, cw - 46, 4);
+      ctx.fillRect(23, ch - 20, cw - 46, 4);
       ctx.fillStyle = "#dc2626";
-      ctx.fillRect(46, 110, cw - 92, 8);
-      ctx.fillRect(46, ch - 118, cw - 92, 8);
-      ctx.font = "bold 24px monospace";
+      ctx.fillRect(23, 55, cw - 46, 4);
+      ctx.fillRect(23, ch - 59, cw - 46, 4);
+      ctx.font = "bold 12px monospace";
       ctx.fillStyle = "#dc2626";
-      ctx.fillText("+", 18, 112);
-      ctx.fillText("+", 18, ch - 102);
+      ctx.fillText("+", 9, 56);
+      ctx.fillText("+", 9, ch - 51);
       ctx.fillStyle = "#2563eb";
-      ctx.fillText("-", 20, 48);
-      ctx.fillText("-", 20, ch - 26);
-      // Center DIP trench
+      ctx.fillText("-", 10, 24);
+      ctx.fillText("-", 10, ch - 13);
       ctx.fillStyle = "#d4d2c9";
-      ctx.fillRect(0, ch / 2 - 16, cw, 32);
-      // Column numbers and row letters
+      ctx.fillRect(0, ch / 2 - 8, cw, 16);
       ctx.fillStyle = "#64748b";
-      ctx.font = "bold 18px monospace";
+      ctx.font = "bold 9px monospace";
       for (const n of [1, 5, 10, 15, 20, 25, 30]) {
-        const px = 56 + ((n - 1) / 29) * (cw - 112);
-        ctx.fillText(String(n), px - 8, 148);
-        ctx.fillText(String(n), px - 8, ch - 134);
+        const px = 28 + ((n - 1) / 29) * (cw - 56);
+        ctx.fillText(String(n), px - 4, 74);
+        ctx.fillText(String(n), px - 4, ch - 67);
       }
-      const rows = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-      rows.forEach((r, idx) => {
-        const py = idx < 5 ? 175 + idx * 31 : 386 + (idx - 5) * 31;
-        ctx.fillText(r, 18, py);
-        ctx.fillText(r, cw - 30, py);
-      });
     });
 
     const body = new THREE.Mesh(
@@ -625,13 +594,6 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     body.receiveShadow = true;
     group.add(body);
 
-    // Side interlocking dovetail tabs + center recessed shadow strip
-    const tabMat = new THREE.MeshStandardMaterial({ color: 0xe6e4dc, roughness: 0.72 });
-    for (const tz of [-1.4, 1.4]) {
-      const tab = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.72, 0.55), tabMat);
-      tab.position.set(w / 2 + 0.08, 0.36, tz);
-      group.add(tab);
-    }
     const trench = new THREE.Mesh(
       new THREE.BoxGeometry(w - 0.1, 0.04, 0.26),
       new THREE.MeshStandardMaterial({ color: 0xcbc9c0, roughness: 0.85 })
@@ -639,10 +601,7 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     trench.position.set(0, 0.835, 0);
     group.add(trench);
 
-    // Instanced tie-point sockets (1 draw call for all 400 holes)
-    const holeGeo = new THREE.BoxGeometry(0.125, 0.055, 0.125);
-    const holeMat = new THREE.MeshStandardMaterial({ color: 0x1b1d22, roughness: 0.78, metalness: 0.25 });
-    const inst = new THREE.InstancedMesh(holeGeo, holeMat, def.pins.length);
+    const inst = new THREE.InstancedMesh(SHARED_GEO.bbHole, SHARED_MAT.bbHole, def.pins.length);
     const dummy = new THREE.Object3D();
     const pinIds: string[] = [];
     def.pins.forEach((p, idx) => {
@@ -666,19 +625,10 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     body.receiveShadow = true;
     group.add(body);
 
-    // Side ventilation ribs
-    const ventMat = new THREE.MeshStandardMaterial({ color: 0x0e1015, roughness: 0.8 });
-    for (let i = 0; i < 6; i++) {
-      const vent = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.85, 0.14), ventMat);
-      vent.position.set(-w / 2 - 0.01, 0.78, -1.0 + i * 0.4);
-      group.add(vent);
-    }
-
-    // Backlit LCD Screen
     if (typeof document !== "undefined") {
       const c = document.createElement("canvas");
-      c.width = 320;
-      c.height = 160;
+      c.width = 256;
+      c.height = 128;
       anim.psuCanvas = c;
       anim.psuTex = new THREE.CanvasTexture(c);
       anim.psuTex.colorSpace = THREE.SRGBColorSpace;
@@ -691,20 +641,11 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       group.add(screen);
     }
 
-    // Clickable Illuminated Power Rocker Switch
-    const swHousing = new THREE.Mesh(
-      new THREE.BoxGeometry(0.75, 0.14, 0.46),
-      new THREE.MeshStandardMaterial({ color: 0x0d0e12, roughness: 0.6 })
-    );
+    const swHousing = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.14, 0.46), SHARED_MAT.holeDark);
     swHousing.position.set(-1.15, 1.56, 0.92);
     const swRocker = new THREE.Mesh(
       new THREE.BoxGeometry(0.56, 0.18, 0.34),
-      new THREE.MeshStandardMaterial({
-        color: 0xdc2626,
-        emissive: 0xef4444,
-        emissiveIntensity: 0.45,
-        roughness: 0.35,
-      })
+      new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0xef4444, emissiveIntensity: 0.45, roughness: 0.35 })
     );
     swRocker.position.set(-1.15, 1.65, 0.92);
     swRocker.userData = { kind: "part-interactive", action: "toggle-psu", partId: instance.id };
@@ -712,36 +653,22 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     anim.psuSwitch = swRocker;
     anim.psuSwitchSpring = { value: instance.params.enabled !== false ? 1 : 0, velocity: 0 };
 
-    // CC Overload Warning LED
-    anim.psuCcLedMat = new THREE.MeshStandardMaterial({
-      color: 0xe5484d,
-      emissive: 0xe5484d,
-      emissiveIntensity: 0.05,
-    });
-    const ccLed = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.08, 14), anim.psuCcLedMat);
+    anim.psuCcLedMat = new THREE.MeshStandardMaterial({ color: 0xe5484d, emissive: 0xe5484d, emissiveIntensity: 0.05 });
+    const ccLed = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.08, 10), anim.psuCcLedMat);
     ccLed.position.set(0.15, 1.56, 0.92);
     group.add(ccLed);
 
-    // Knurled Banana Binding Posts with Brass Inserts
-    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd4a33b, metalness: 0.85, roughness: 0.25 });
-    const redPost = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.26, 0.34, 18),
-      new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.38 })
-    );
+    const redPost = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.34, 14), SHARED_MAT.redPlastic);
     redPost.position.set(1.55, 1.68, -0.55);
-    const redHole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.36, 12), brassMat);
+    const redHole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.36, 10), SHARED_MAT.brass);
     redHole.position.set(1.55, 1.69, -0.55);
 
-    const blkPost = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.26, 0.34, 18),
-      new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.42 })
-    );
+    const blkPost = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.34, 14), SHARED_MAT.darkPlastic);
     blkPost.position.set(1.55, 1.68, 0.55);
-    const blkHole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.36, 12), brassMat);
+    const blkHole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.36, 10), SHARED_MAT.brass);
     blkHole.position.set(1.55, 1.69, 0.55);
     group.add(redPost, redHole, blkPost, blkHole);
   } else if (instance.type === "resistor") {
-    // Authentic Flared Dog-Bone Ceramic Resistor Body via LatheGeometry
     const profile = [
       new THREE.Vector2(0.04, -0.52),
       new THREE.Vector2(0.22, -0.48),
@@ -758,7 +685,7 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       emissiveIntensity: 0,
       roughness: 0.48,
     });
-    const body = new THREE.Mesh(new THREE.LatheGeometry(profile, 22), anim.resistorBodyMat);
+    const body = new THREE.Mesh(new THREE.LatheGeometry(profile, 14), anim.resistorBodyMat);
     body.rotation.z = Math.PI / 2;
     body.position.y = 0.38;
     body.castShadow = true;
@@ -774,7 +701,7 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     bands.forEach((hex, idx) => {
       const [bx, br] = bandSpec[idx]!;
       const ring = new THREE.Mesh(
-        new THREE.CylinderGeometry(br, br, 0.085, 20),
+        new THREE.CylinderGeometry(br, br, 0.085, 14),
         new THREE.MeshStandardMaterial({ color: hex, roughness: 0.35 })
       );
       ring.rotation.z = Math.PI / 2;
@@ -782,14 +709,12 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       group.add(ring);
     });
 
-    // Bent Tinned Copper Axial Leads dropping to A and B pins
-    const leadMat = new THREE.MeshStandardMaterial({ color: 0xd1d8e0, metalness: 0.88, roughness: 0.2 });
-    const horizLead = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 1.7, 10), leadMat);
+    const horizLead = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 1.7, 8), SHARED_MAT.steel);
     horizLead.rotation.z = Math.PI / 2;
     horizLead.position.y = 0.38;
-    const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.24, 10), leadMat);
+    const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.24, 8), SHARED_MAT.steel);
     legL.position.set(-0.85, 0.28, 0);
-    const legR = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.24, 10), leadMat);
+    const legR = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.24, 8), SHARED_MAT.steel);
     legR.position.set(0.85, 0.28, 0);
     group.add(horizLead, legL, legR);
   } else if (instance.type === "led") {
@@ -804,22 +729,14 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     anim.ledBaseColor = hex;
     anim.ledBrightnessSpring = { value: 0, velocity: 0 };
 
-    const holder = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32, 0.34, 0.14, 20),
-      new THREE.MeshStandardMaterial({ color: 0x1a1c22, roughness: 0.6 })
-    );
+    const holder = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.34, 0.14, 14), SHARED_MAT.darkPlastic);
     holder.position.y = 0.1;
-    group.add(holder);
-
-    // Internal visible LED anvil, cathode cup, and tiny die
-    const metalMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.9, roughness: 0.2 });
-    const anvil = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.34, 0.06), metalMat);
+    const anvil = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.34, 0.06), SHARED_MAT.silver);
     anvil.position.set(0.08, 0.36, 0);
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.3, 0.05), metalMat);
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.3, 0.05), SHARED_MAT.silver);
     post.position.set(-0.09, 0.34, 0);
-    group.add(anvil, post);
+    group.add(holder, anvil, post);
 
-    // Flanged translucent epoxy dome
     anim.ledDomeMat = new THREE.MeshStandardMaterial({
       color: hex,
       emissive: hex,
@@ -829,15 +746,15 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       roughness: 0.14,
       metalness: 0.05,
     });
-    const flange = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.08, 20), anim.ledDomeMat);
+    const flange = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.08, 14), anim.ledDomeMat);
     flange.position.y = 0.22;
-    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.255, 0.44, 22), anim.ledDomeMat);
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.255, 0.44, 14), anim.ledDomeMat);
     cyl.position.y = 0.46;
-    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.255, 22, 14, 0, Math.PI * 2, 0, Math.PI / 2), anim.ledDomeMat);
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.255, 14, 10, 0, Math.PI * 2, 0, Math.PI / 2), anim.ledDomeMat);
     dome.position.y = 0.68;
     group.add(flange, cyl, dome);
 
-    // Volumetric glowing halo around dome when illuminated
+    // Zero-cost volumetric halo + baked radial floor glow (replaces expensive dynamic PointLight)
     anim.ledHaloMat = new THREE.MeshBasicMaterial({
       color: hex,
       transparent: true,
@@ -845,16 +762,25 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const halo = new THREE.Mesh(new THREE.SphereGeometry(0.56, 18, 14), anim.ledHaloMat);
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(0.56, 12, 10), anim.ledHaloMat);
     halo.position.y = 0.62;
     group.add(halo);
     anim.ledHaloMesh = halo;
 
-    anim.ledGlowLight = new THREE.PointLight(hex, 0, 3.8);
-    anim.ledGlowLight.position.set(0, 0.95, 0);
-    group.add(anim.ledGlowLight);
+    const glowTex = getRadialGlowTexture();
+    anim.ledFloorGlowMat = new THREE.MeshBasicMaterial({
+      color: hex,
+      map: glowTex ?? undefined,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const floorGlow = new THREE.Mesh(SHARED_GEO.ledFloorGlow, anim.ledFloorGlowMat);
+    floorGlow.rotation.x = -Math.PI / 2;
+    floorGlow.position.y = 0.03;
+    group.add(floorGlow);
   } else if (instance.type === "servo-sg90") {
-    // Translucent Cobalt-Blue SG90 Housing with Visible Internal White Gear Stack
     const body = new THREE.Mesh(
       new THREE.BoxGeometry(2.3, 2.22, 1.22),
       new THREE.MeshStandardMaterial({ color: 0x1d4ed8, transparent: true, opacity: 0.82, roughness: 0.28 })
@@ -863,12 +789,11 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     body.castShadow = true;
     group.add(body);
 
-    const gearMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.4 });
-    const g1 = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.22, 16), gearMat);
+    const g1 = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.22, 12), SHARED_MAT.whiteGear);
     g1.position.set(-0.55, 1.92, 0);
-    const g2 = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.22, 14), gearMat);
+    const g2 = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.22, 10), SHARED_MAT.whiteGear);
     g2.position.set(0.05, 1.88, 0.14);
-    const g3 = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.22, 14), gearMat);
+    const g3 = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.22, 10), SHARED_MAT.whiteGear);
     g3.position.set(0.5, 1.84, -0.1);
     group.add(g1, g2, g3);
 
@@ -877,86 +802,56 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.38 })
     );
     ear.position.y = 1.66;
-    group.add(ear);
-
     const boss = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.55, 0.55, 0.42, 22),
+      new THREE.CylinderGeometry(0.55, 0.55, 0.42, 16),
       new THREE.MeshStandardMaterial({ color: 0x2563eb, transparent: true, opacity: 0.88, roughness: 0.3 })
     );
     boss.position.set(-0.55, 2.38, 0);
     const subBoss = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.24, 0.32, 16),
+      new THREE.CylinderGeometry(0.24, 0.24, 0.32, 12),
       new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.3 })
     );
     subBoss.position.set(0.05, 2.32, 0);
-    group.add(boss, subBoss);
+    group.add(ear, boss, subBoss);
 
-    // 3-wire Brown/Red/Orange Ribbon Cable Pigtail to Header
     const wireColors = [0x78350f, 0xdc2626, 0xf97316];
     wireColors.forEach((col, i) => {
-      const z = -PITCH + i * PITCH;
       const seg = new THREE.Mesh(
         new THREE.BoxGeometry(0.32, 0.08, 0.09),
         new THREE.MeshStandardMaterial({ color: col, roughness: 0.55 })
       );
-      seg.position.set(1.25, 0.24, z);
+      seg.position.set(1.25, 0.24, -PITCH + i * PITCH);
       group.add(seg);
     });
-    const hdr = new THREE.Mesh(
-      new THREE.BoxGeometry(0.26, 0.26, 0.8),
-      new THREE.MeshStandardMaterial({ color: 0x14151a, roughness: 0.65 })
-    );
+    const hdr = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 0.8), SHARED_MAT.darkPlastic);
     hdr.position.set(1.38, 0.22, 0);
     group.add(hdr);
 
-    // Detailed White Servo Arm + Brass Retention Screw
     const hornGroup = new THREE.Group();
     hornGroup.position.set(-0.55, 2.66, 0);
-    const hornMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 });
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.18, 18), hornMat);
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.13, 0.26), hornMat);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.18, 14), SHARED_MAT.hornWhite);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.13, 0.26), SHARED_MAT.hornWhite);
     arm.position.x = 0.68;
-    const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.13, 14), hornMat);
+    const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.13, 10), SHARED_MAT.hornWhite);
     tip.position.x = 1.42;
-    const screw = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.09, 0.09, 0.21, 12),
-      new THREE.MeshStandardMaterial({ color: 0xd4a33b, metalness: 0.88, roughness: 0.22 })
-    );
+    const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.21, 10), SHARED_MAT.brass);
     hornGroup.add(hub, arm, tip, screw);
     group.add(hornGroup);
     anim.servoHorn = hornGroup;
     anim.servoPhysics = { angle: Number(instance.params.angle ?? 90), velocity: 0 };
   } else if (instance.type === "buzzer") {
-    const housing = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.7, 0.72, 0.86, 28),
-      new THREE.MeshStandardMaterial({ color: 0x15171d, roughness: 0.48 })
-    );
+    const housing = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.72, 0.86, 20), SHARED_MAT.darkPlastic);
     housing.position.y = 0.45;
     housing.castShadow = true;
-    group.add(housing);
-
-    // Top polarity ring + exposed vibrating brass piezo disc inside acoustic port
-    const topRim = new THREE.Mesh(
-      new THREE.RingGeometry(0.24, 0.64, 28),
-      new THREE.MeshStandardMaterial({ color: 0x1f222b, roughness: 0.55, side: THREE.DoubleSide })
-    );
-    topRim.rotation.x = -Math.PI / 2;
-    topRim.position.y = 0.885;
-    group.add(topRim);
-
-    const disc = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.22, 0.22, 0.05, 18),
-      new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.85, roughness: 0.22 })
-    );
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.05, 14), SHARED_MAT.brass);
     disc.position.y = 0.85;
-    group.add(disc);
+    group.add(housing, disc);
     anim.buzzerDisc = disc;
 
-    // Triple expanding acoustic pressure wave rings
     anim.buzzerRings = [];
     for (let i = 0; i < 3; i++) {
       const waveRing = new THREE.Mesh(
-        new THREE.RingGeometry(0.72, 0.84, 32),
+        new THREE.RingGeometry(0.72, 0.84, 24),
         new THREE.MeshBasicMaterial({ color: 0x828fff, transparent: true, opacity: 0, side: THREE.DoubleSide })
       );
       waveRing.rotation.x = -Math.PI / 2;
@@ -975,21 +870,14 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
 
     addMountingHoles(group, [[-1.12, -1.14], [1.12, -1.14], [-1.12, 1.14], [1.12, 1.14]], 0.12);
 
-    // Copper flex ribbon cable tucking under bottom glass edge
     const flex = new THREE.Mesh(
       new THREE.BoxGeometry(1.15, 0.04, 0.32),
       new THREE.MeshStandardMaterial({ color: 0xb45309, metalness: 0.4, roughness: 0.45 })
     );
     flex.position.set(0, 0.22, 1.16);
-    group.add(flex);
-
-    // Glossy OLED glass bezel
-    const bezel = new THREE.Mesh(
-      new THREE.BoxGeometry(2.58, 0.14, 1.78),
-      new THREE.MeshStandardMaterial({ color: 0x05070b, roughness: 0.18, metalness: 0.15 })
-    );
+    const bezel = new THREE.Mesh(new THREE.BoxGeometry(2.58, 0.14, 1.78), SHARED_MAT.holeDark);
     bezel.position.set(0, 0.25, 0.22);
-    group.add(bezel);
+    group.add(flex, bezel);
 
     if (typeof document !== "undefined") {
       const c = document.createElement("canvas");
@@ -1013,83 +901,47 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       group.add(glass);
     }
   } else if (instance.type === "push-button") {
-    const base = new THREE.Mesh(
-      new THREE.BoxGeometry(1.1, 0.4, 1.1),
-      new THREE.MeshStandardMaterial({ color: 0x1e2028, roughness: 0.55 })
-    );
+    const base = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.4, 1.1), SHARED_MAT.darkPlastic);
     base.position.y = 0.22;
     base.castShadow = true;
-    group.add(base);
-
-    // Brushed steel retainer plate + 4 corner rivets
-    const plate = new THREE.Mesh(
-      new THREE.BoxGeometry(1.12, 0.06, 1.12),
-      new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.85, roughness: 0.25 })
-    );
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.06, 1.12), SHARED_MAT.silver);
     plate.position.y = 0.44;
-    group.add(plate);
-
-    const rivetMat = new THREE.MeshStandardMaterial({ color: 0x18191f, roughness: 0.45 });
-    for (const rx of [-0.42, 0.42]) {
-      for (const rz of [-0.42, 0.42]) {
-        const rv = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.09, 10), rivetMat);
-        rv.position.set(rx, 0.46, rz);
-        group.add(rv);
-      }
-    }
-
-    const cap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32, 0.34, 0.32, 22),
-      new THREE.MeshStandardMaterial({ color: 0x14151a, roughness: 0.38 })
-    );
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.34, 0.32, 16), SHARED_MAT.icBody);
     cap.position.y = 0.6;
     cap.userData = { kind: "part-interactive", action: "press-button", partId: instance.id };
-    group.add(cap);
+    group.add(base, plate, cap);
     anim.buttonCap = cap;
     anim.buttonSpring = { value: 0, velocity: 0 };
   } else if (instance.type === "potentiometer") {
-    const dialTex = makeCanvasTexture(256, 256, (ctx, cw, ch) => {
+    const dialTex = getCachedCanvasTexture("pot-dial", 128, 128, (ctx, cw, ch) => {
       ctx.fillStyle = "#172554";
       ctx.fillRect(0, 0, cw, ch);
       ctx.strokeStyle = "#60a5fa";
-      ctx.lineWidth = 6;
+      ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.arc(cw / 2, ch / 2, 102, Math.PI * 0.75, Math.PI * 2.25);
+      ctx.arc(cw / 2, ch / 2, 51, Math.PI * 0.75, Math.PI * 2.25);
       ctx.stroke();
       ctx.fillStyle = "#cbd5e1";
-      ctx.font = "bold 22px monospace";
-      ctx.fillText("0", 42, 214);
-      ctx.fillText("100", 184, 214);
+      ctx.font = "bold 11px monospace";
+      ctx.fillText("0", 21, 107);
+      ctx.fillText("100", 92, 107);
     });
     const body = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.86, 0.86, 0.56, 28),
+      new THREE.CylinderGeometry(0.86, 0.86, 0.56, 20),
       new THREE.MeshStandardMaterial({ color: 0x1e3a8a, map: dialTex ?? undefined, roughness: 0.45 })
     );
     body.position.y = 0.3;
     body.castShadow = true;
-    group.add(body);
-
-    // Metallic hex nut + bushing collar
-    const hexNut = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.54, 0.54, 0.16, 6),
-      new THREE.MeshStandardMaterial({ color: 0xd1d5db, metalness: 0.88, roughness: 0.24 })
-    );
+    const hexNut = new THREE.Mesh(new THREE.CylinderGeometry(0.54, 0.54, 0.16, 6), SHARED_MAT.steel);
     hexNut.position.y = 0.64;
-    group.add(hexNut);
+    group.add(body, hexNut);
 
-    // Knurled Knob with Aluminum Top Ring + Luminous Pointer
     const knobGroup = new THREE.Group();
     knobGroup.position.set(0, 0.72, 0);
-    const shaft = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.44, 0.5, 0.72, 20),
-      new THREE.MeshStandardMaterial({ color: 0x17181d, roughness: 0.34 })
-    );
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.5, 0.72, 16), SHARED_MAT.icBody);
     shaft.position.y = 0.36;
     shaft.userData = { kind: "part-interactive", action: "drag-pot", partId: instance.id };
-    const topCap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.4, 0.4, 0.04, 20),
-      new THREE.MeshStandardMaterial({ color: 0x2a2e38, metalness: 0.75, roughness: 0.25 })
-    );
+    const topCap = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.04, 16), SHARED_MAT.silver);
     topCap.position.y = 0.73;
     const pointer = new THREE.Mesh(
       new THREE.BoxGeometry(0.08, 0.06, 0.36),
@@ -1101,18 +953,18 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     anim.potKnob = knobGroup;
     anim.potSpring = { value: Number(instance.params.position ?? 0.5), velocity: 0 };
   } else if (instance.type === "hc-sr04") {
-    const tex = makeCanvasTexture(512, 256, (ctx, cw, ch) => {
+    const tex = getCachedCanvasTexture("hc-sr04", 256, 128, (ctx, cw, ch) => {
       ctx.fillStyle = "#1d4ed8";
       ctx.fillRect(0, 0, cw, ch);
       ctx.strokeStyle = "#93c5fd";
-      ctx.lineWidth = 4;
-      ctx.strokeRect(8, 8, cw - 16, ch - 16);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(4, 4, cw - 8, ch - 8);
       ctx.fillStyle = "#f8fafc";
-      ctx.font = "bold 26px monospace";
-      ctx.fillText("HC-SR04", 198, 52);
-      ctx.font = "bold 22px monospace";
-      ctx.fillText("T", 46, 224);
-      ctx.fillText("R", 446, 224);
+      ctx.font = "bold 13px monospace";
+      ctx.fillText("HC-SR04", 99, 26);
+      ctx.font = "bold 11px monospace";
+      ctx.fillText("T", 23, 112);
+      ctx.fillText("R", 223, 112);
     });
     const pcb = new THREE.Mesh(
       new THREE.BoxGeometry(w, 0.16, d),
@@ -1120,39 +972,26 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     );
     pcb.position.y = 0.12;
     pcb.castShadow = true;
-    group.add(pcb);
-
-    // 4 MHz Crystal between ultrasonic cans
-    const xtal = new THREE.Mesh(
-      new THREE.BoxGeometry(0.56, 0.24, 0.24),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.18 })
-    );
+    const xtal = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.24, 0.24), SHARED_MAT.steel);
     xtal.position.set(0, 0.32, -0.45);
-    group.add(xtal);
+    group.add(pcb, xtal);
 
-    // Twin Machined Aluminum Transducers with Concentric Bezels & Acoustic Mesh
-    const canMat = new THREE.MeshStandardMaterial({ color: 0xd8dee9, metalness: 0.88, roughness: 0.2 });
-    const meshMat = new THREE.MeshStandardMaterial({ color: 0x171b24, roughness: 0.9, metalness: 0.35 });
     for (const sx of [-1.22, 1.22]) {
-      const can = new THREE.Mesh(new THREE.CylinderGeometry(0.74, 0.74, 1.15, 28), canMat);
+      const can = new THREE.Mesh(new THREE.CylinderGeometry(0.74, 0.74, 1.15, 20), SHARED_MAT.steel);
       can.position.set(sx, 0.76, -0.1);
       can.castShadow = true;
-      const rim = new THREE.Mesh(
-        new THREE.TorusGeometry(0.66, 0.07, 10, 28),
-        canMat
-      );
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.66, 0.07, 8, 20), SHARED_MAT.steel);
       rim.rotation.x = Math.PI / 2;
       rim.position.set(sx, 1.34, -0.1);
-      const grille = new THREE.Mesh(new THREE.CylinderGeometry(0.61, 0.61, 0.04, 24), meshMat);
+      const grille = new THREE.Mesh(new THREE.CylinderGeometry(0.61, 0.61, 0.04, 16), SHARED_MAT.meshDark);
       grille.position.set(sx, 1.32, -0.1);
       group.add(can, rim, grille);
     }
 
-    // Animated 3D Ultrasonic Sonar Pulse Waves traveling toward target (-Z)
     anim.sonarRings = [];
     for (let i = 0; i < 3; i++) {
       const wave = new THREE.Mesh(
-        new THREE.RingGeometry(0.28, 0.36, 24),
+        new THREE.RingGeometry(0.28, 0.36, 18),
         new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0, side: THREE.DoubleSide })
       );
       wave.position.set(-1.22, 0.95, -1.0);
@@ -1160,33 +999,23 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
       anim.sonarRings.push(wave);
     }
 
-    // Draggable 3D Ultrasonic Obstacle Target Paddle
     const targetGroup = new THREE.Group();
     const initDist = Number(instance.params.distanceCm ?? 35);
     targetGroup.position.set(0, 0, sonarDistanceToLocalZ(initDist));
-    const stand = new THREE.Mesh(
-      new THREE.BoxGeometry(1.7, 0.1, 0.45),
-      new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.7 })
-    );
+    const stand = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.1, 0.45), SHARED_MAT.darkPlastic);
     stand.position.y = 0.05;
-    targetGroup.add(stand);
-
-    const paddleMat = new THREE.MeshStandardMaterial({
-      color: 0x5e6ad2,
-      transparent: true,
-      opacity: 0.32,
-      roughness: 0.2,
-      side: THREE.DoubleSide,
-    });
-    const paddle = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.45, 0.08), paddleMat);
+    const paddle = new THREE.Mesh(
+      new THREE.BoxGeometry(1.8, 1.45, 0.08),
+      new THREE.MeshStandardMaterial({ color: 0x5e6ad2, transparent: true, opacity: 0.32, roughness: 0.2, side: THREE.DoubleSide })
+    );
     paddle.position.y = 0.82;
     paddle.userData = { kind: "part-interactive", action: "drag-sonar-target", partId: instance.id };
-    targetGroup.add(paddle);
+    targetGroup.add(stand, paddle);
 
     if (typeof document !== "undefined") {
       const c = document.createElement("canvas");
-      c.width = 192;
-      c.height = 64;
+      c.width = 160;
+      c.height = 54;
       anim.sonarTargetCanvas = c;
       anim.sonarTargetTex = new THREE.CanvasTexture(c);
       anim.sonarTargetTex.colorSpace = THREE.SRGBColorSpace;
@@ -1202,55 +1031,30 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     group.add(targetGroup);
     anim.sonarTarget = targetGroup;
   } else if (instance.type === "dht22") {
-    const body = new THREE.Mesh(
-      new THREE.BoxGeometry(w, 0.82, 1.92),
-      new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.55 })
-    );
+    const body = new THREE.Mesh(new THREE.BoxGeometry(w, 0.82, 1.92), SHARED_MAT.whiteGear);
     body.position.set(0, 0.43, -0.15);
     body.castShadow = true;
-    group.add(body);
-
-    // Top Mounting Tab with Screw Hole
-    const tab = new THREE.Mesh(
-      new THREE.BoxGeometry(0.9, 0.24, 0.46),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.55 })
-    );
+    const tab = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.24, 0.46), SHARED_MAT.whiteGear);
     tab.position.set(0, 0.14, -1.32);
-    const tabHole = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.14, 0.14, 0.28, 14),
-      new THREE.MeshStandardMaterial({ color: 0x0b0d12, roughness: 0.9 })
-    );
+    const tabHole = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.28, 10), SHARED_MAT.holeDark);
     tabHole.position.set(0, 0.14, -1.32);
-    group.add(tab, tabHole);
-
-    // Recessed dark sensor chamber behind louvered grille slots
-    const cavity = new THREE.Mesh(
-      new THREE.BoxGeometry(1.16, 0.06, 1.32),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 })
-    );
+    const cavity = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.06, 1.32), SHARED_MAT.meshDark);
     cavity.position.set(0, 0.835, -0.18);
-    group.add(cavity);
+    group.add(body, tab, tabHole, cavity);
 
-    const louverMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.5 });
     for (let r = 0; r < 4; r++) {
-      const slat = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.08, 0.12), louverMat);
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.08, 0.12), SHARED_MAT.hornWhite);
       slat.position.set(0, 0.86, -0.66 + r * 0.34);
       slat.rotation.x = 0.22;
       group.add(slat);
     }
 
-    // Subtle thermal tint status LED
-    anim.dhtStatusLedMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x38bdf8,
-      emissiveIntensity: 0.5,
-    });
-    const led = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.05, 12), anim.dhtStatusLedMat);
+    anim.dhtStatusLedMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 0.5 });
+    const led = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.05, 10), anim.dhtStatusLedMat);
     led.position.set(0.5, 0.86, 0.62);
     group.add(led);
   }
 
-  // Add individual pin meshes for all non-breadboard parts
   if (instance.type !== "breadboard-half") {
     for (const pin of def.pins) {
       const pm = createPinMarker(instance.id, pin.id, pin.localPos, pin.role);
@@ -1300,7 +1104,7 @@ export function updatePartVisual(
       anim.ledDomeMat.emissiveIntensity = 0.25;
       anim.ledDomeMat.opacity = 0.96;
       if (anim.ledHaloMat) anim.ledHaloMat.opacity = 0;
-      if (anim.ledGlowLight) anim.ledGlowLight.intensity = 0;
+      if (anim.ledFloorGlowMat) anim.ledFloorGlowMat.opacity = 0;
     } else {
       const targetBright = compState?.brightness ?? 0;
       const smoothBright = anim.ledBrightnessSpring
@@ -1308,18 +1112,19 @@ export function updatePartVisual(
         : targetBright;
       anim.ledDomeMat.color.setHex(anim.ledBaseColor ?? 0xef4444);
       anim.ledDomeMat.emissive.setHex(anim.ledBaseColor ?? 0xef4444);
-      anim.ledDomeMat.emissiveIntensity = 0.06 + smoothBright * 2.5;
+      anim.ledDomeMat.emissiveIntensity = 0.06 + smoothBright * 2.6;
       anim.ledDomeMat.opacity = 0.78 + smoothBright * 0.16;
       if (anim.ledHaloMat && anim.ledHaloMesh) {
-        anim.ledHaloMat.opacity = smoothBright * 0.28;
+        anim.ledHaloMat.opacity = smoothBright * 0.32;
         const s = 0.85 + smoothBright * 0.35;
         anim.ledHaloMesh.scale.set(s, s, s);
       }
-      if (anim.ledGlowLight) anim.ledGlowLight.intensity = smoothBright * 2.2;
+      if (anim.ledFloorGlowMat) {
+        anim.ledFloorGlowMat.opacity = smoothBright * 0.42;
+      }
     }
   } else if (instance.type === "resistor" && anim.resistorBodyMat) {
     const mw = compState?.powerMw ?? 0;
-    // Subtle warm thermal glow if resistor dissipates > 250 mW
     const heat = mw > 250 ? Math.min(1, (mw - 250) / 500) : 0;
     anim.resistorBodyMat.emissiveIntensity = heat * (0.8 + 0.2 * Math.sin(timeSec * 8));
   } else if (instance.type === "servo-sg90" && anim.servoHorn) {
@@ -1358,7 +1163,6 @@ export function updatePartVisual(
         ctx.fillRect(0, 0, 128, 64);
         if (buf && powered) {
           for (let y = 0; y < 64; y++) {
-            // Authentic dual-zone SSD1306 OLED: top 16px yellow header, bottom 48px ice-cyan
             ctx.fillStyle = y < 16 ? "#fde047" : "#5eead4";
             for (let x = 0; x < 128; x++) {
               if (buf[y * 128 + x]) {
@@ -1380,18 +1184,15 @@ export function updatePartVisual(
     anim.potKnob.rotation.y = -((smoothPos - 0.5) * 270 * Math.PI) / 180;
   } else if (instance.type === "arduino-uno") {
     const bp = electrical.boardPower[instance.id];
-    if (anim.boardPwrLedMat) {
-      anim.boardPwrLedMat.emissiveIntensity = bp?.powered ? 1.15 : 0.03;
-    }
+    if (anim.boardPwrLedMat) anim.boardPwrLedMat.emissiveIntensity = bp?.powered ? 1.15 : 0.03;
     if (anim.boardUserLedMat) {
       const d13 = sim?.boardPinStates[instance.id]?.["D13"];
-      const on = Boolean(bp?.powered && d13 && d13.mode === "OUTPUT" && d13.pwmDuty > 0.1);
-      anim.boardUserLedMat.emissiveIntensity = on ? 2.0 : 0.04;
+      anim.boardUserLedMat.emissiveIntensity =
+        bp?.powered && d13 && d13.mode === "OUTPUT" && d13.pwmDuty > 0.1 ? 2.0 : 0.04;
     }
     if (anim.boardTxLedMat) {
       const lastTx = sim?.serialTxAtMs[instance.id] ?? 0;
-      const flashing = bp?.powered && lastTx > 0 && nowMs - lastTx < 140;
-      anim.boardTxLedMat.emissiveIntensity = flashing ? 2.2 : 0.03;
+      anim.boardTxLedMat.emissiveIntensity = bp?.powered && lastTx > 0 && nowMs - lastTx < 140 ? 2.2 : 0.03;
     }
     if (anim.resetCap && anim.resetSpring) {
       const pressed = Boolean(anim.resetPressUntil && nowMs < anim.resetPressUntil);
@@ -1400,18 +1201,15 @@ export function updatePartVisual(
     }
   } else if (instance.type === "esp32-devkit") {
     const bp = electrical.boardPower[instance.id];
-    if (anim.boardPwrLedMat) {
-      anim.boardPwrLedMat.emissiveIntensity = bp?.powered ? 1.1 : 0.03;
-    }
+    if (anim.boardPwrLedMat) anim.boardPwrLedMat.emissiveIntensity = bp?.powered ? 1.1 : 0.03;
     if (anim.boardUserLedMat) {
       const g2 = sim?.boardPinStates[instance.id]?.["GPIO2"];
-      const on = Boolean(bp?.powered && g2 && g2.mode === "OUTPUT" && g2.pwmDuty > 0.1);
-      anim.boardUserLedMat.emissiveIntensity = on ? 2.0 : 0.04;
+      anim.boardUserLedMat.emissiveIntensity =
+        bp?.powered && g2 && g2.mode === "OUTPUT" && g2.pwmDuty > 0.1 ? 2.0 : 0.04;
     }
     if (anim.boardTxLedMat) {
       const lastTx = sim?.serialTxAtMs[instance.id] ?? 0;
-      const flashing = bp?.powered && lastTx > 0 && nowMs - lastTx < 140;
-      anim.boardTxLedMat.emissiveIntensity = flashing ? 2.0 : 0.03;
+      anim.boardTxLedMat.emissiveIntensity = bp?.powered && lastTx > 0 && nowMs - lastTx < 140 ? 2.0 : 0.03;
     }
     if (anim.resetCap && anim.resetSpring) {
       const pressed = Boolean(anim.resetPressUntil && nowMs < anim.resetPressUntil);
@@ -1430,12 +1228,8 @@ export function updatePartVisual(
           ? 0x5e6ad2
           : 0x000000;
       const active = Boolean(bp?.powered && (radio?.wifiActive || radio?.btActive));
-      if (active) {
-        anim.antennaGlowMat.emissive.setHex(rfColor);
-        anim.antennaGlowMat.emissiveIntensity = 1.6 * pulse;
-      } else {
-        anim.antennaGlowMat.emissiveIntensity = 0;
-      }
+      anim.antennaGlowMat.emissiveIntensity = active ? 1.6 * pulse : 0;
+      if (active) anim.antennaGlowMat.emissive.setHex(rfColor);
       if (anim.rfRings) {
         anim.rfRings.forEach((ring, idx) => {
           const mat = ring.material as THREE.MeshBasicMaterial;
@@ -1463,9 +1257,7 @@ export function updatePartVisual(
       const mat = anim.psuSwitch.material as THREE.MeshStandardMaterial;
       mat.emissiveIntensity = 0.08 + sw * 0.6;
     }
-    if (anim.psuCcLedMat) {
-      anim.psuCcLedMat.emissiveIntensity = overloaded ? 2.0 : 0.04;
-    }
+    if (anim.psuCcLedMat) anim.psuCcLedMat.emissiveIntensity = overloaded ? 2.0 : 0.04;
     if (anim.psuCanvas && anim.psuTex) {
       const modeTag = !enabled ? "OFF" : overloaded ? "CC" : "CV";
       const txt = `${v.toFixed(1)}V|${ma}mA|${modeTag}`;
@@ -1474,19 +1266,19 @@ export function updatePartVisual(
         const ctx = anim.psuCanvas.getContext("2d");
         if (ctx) {
           ctx.fillStyle = enabled ? "#06111c" : "#07080b";
-          ctx.fillRect(0, 0, 320, 160);
+          ctx.fillRect(0, 0, 256, 128);
           ctx.strokeStyle = overloaded ? "#e5484d" : "#23252a";
-          ctx.lineWidth = 6;
-          ctx.strokeRect(4, 4, 312, 152);
+          ctx.lineWidth = 5;
+          ctx.strokeRect(3, 3, 250, 122);
           ctx.fillStyle = enabled ? "#5eead4" : "#4b5563";
-          ctx.font = "bold 54px monospace";
-          ctx.fillText(`${v.toFixed(1)} V`, 22, 72);
+          ctx.font = "bold 44px monospace";
+          ctx.fillText(`${v.toFixed(1)} V`, 18, 58);
           ctx.fillStyle = overloaded ? "#fca5a5" : "#94a3b8";
-          ctx.font = "28px monospace";
-          ctx.fillText(`${ma} mA`, 24, 128);
+          ctx.font = "22px monospace";
+          ctx.fillText(`${ma} mA`, 20, 102);
           ctx.fillStyle = !enabled ? "#64748b" : overloaded ? "#e5484d" : "#27a644";
-          ctx.font = "bold 26px monospace";
-          ctx.fillText(modeTag, 244, 128);
+          ctx.font = "bold 22px monospace";
+          ctx.fillText(modeTag, 196, 102);
           anim.psuTex.needsUpdate = true;
         }
       }
@@ -1501,16 +1293,16 @@ export function updatePartVisual(
       anim.lastSonarDist = Math.round(distCm);
       const ctx = anim.sonarTargetCanvas.getContext("2d");
       if (ctx) {
-        ctx.clearRect(0, 0, 192, 64);
+        ctx.clearRect(0, 0, 160, 54);
         ctx.fillStyle = "rgba(15, 16, 17, 0.85)";
-        ctx.fillRect(6, 6, 180, 52);
+        ctx.fillRect(4, 4, 152, 46);
         ctx.strokeStyle = "#5e6ad2";
         ctx.lineWidth = 3;
-        ctx.strokeRect(6, 6, 180, 52);
+        ctx.strokeRect(4, 4, 152, 46);
         ctx.fillStyle = "#f7f8f8";
-        ctx.font = "bold 28px monospace";
+        ctx.font = "bold 24px monospace";
         ctx.textAlign = "center";
-        ctx.fillText(`${Math.round(distCm)} cm`, 96, 42);
+        ctx.fillText(`${Math.round(distCm)} cm`, 80, 35);
         anim.sonarTargetTex.needsUpdate = true;
       }
     }
@@ -1521,8 +1313,7 @@ export function updatePartVisual(
         const mat = wave.material as THREE.MeshBasicMaterial;
         if (active) {
           const phase = (timeSec * 2.2 + idx / anim.sonarRings!.length) % 1;
-          const travel = -0.9 + phase * (targetZ + 0.9);
-          wave.position.z = travel;
+          wave.position.z = -0.9 + phase * (targetZ + 0.9);
           const s = 0.8 + phase * 1.4;
           wave.scale.set(s, s, 1);
           mat.opacity = (1 - phase) * 0.7;

@@ -1021,11 +1021,20 @@ export class SimulationRunner {
     for (const [id, vals] of Object.entries(this.sensorValues)) {
       if (typeof vals.distanceCm === "number") sensorDistances[id] = vals.distanceCm;
     }
+    // Fast shallow clone avoids structuredClone overhead on 60 Hz ticks
+    const pinStatesCopy: Record<string, Record<string, BoardPinState>> = {};
+    for (const [bId, map] of Object.entries(this.boardPinStates)) {
+      pinStatesCopy[bId] = { ...map };
+    }
+    const statusCopy: Record<string, BoardRuntimeStatus> = {};
+    for (const [bId, st] of Object.entries(this.boardStatus)) {
+      statusCopy[bId] = { ...st, errors: [...st.errors], warnings: [...st.warnings] };
+    }
     return {
       running: this.running,
       elapsedMs: this.running ? Math.round(performance.now() - this.startTimeMs) : 0,
-      boardPinStates: structuredClone(this.boardPinStates),
-      boardStatus: structuredClone(this.boardStatus),
+      boardPinStates: pinStatesCopy,
+      boardStatus: statusCopy,
       serialLogs: [...this.serialLogs],
       serialTxAtMs: { ...this.serialTxAtMs },
       hcSr04PulseAtMs: { ...this.hcSr04PulseAtMs },

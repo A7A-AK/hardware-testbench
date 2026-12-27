@@ -37,6 +37,12 @@ export interface HoverPinInfo {
   screenY: number;
 }
 
+export interface PerformanceStats {
+  fps: number;
+  frameMs: number;
+  drawCalls: number;
+}
+
 export interface ViewportCallbacks {
   onSelectPart: (partId: string | null) => void;
   onSelectWire: (wireId: string | null) => void;
@@ -48,10 +54,10 @@ export interface ViewportCallbacks {
   onResetBoard: (partId: string) => void;
   onToggleSupply: (partId: string) => void;
   onSonarDistanceChange: (partId: string, distanceCm: number) => void;
+  onPerfStats?: (stats: PerformanceStats) => void;
 }
 
 interface WireVisual {
-  group: THREE.Group;
   tube: THREE.Mesh;
   swayX: SpringState;
   swayZ: SpringState;
@@ -59,8 +65,9 @@ interface WireVisual {
   endPos: THREE.Vector3;
 }
 
-interface FaultParticle {
-  mesh: THREE.Mesh;
+interface PooledParticle {
+  active: boolean;
+  pos: THREE.Vector3;
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
@@ -68,8 +75,9 @@ interface FaultParticle {
 }
 
 function disposeMaterial(mat: THREE.Material): void {
+  if (mat.userData?.shared) return;
   const std = mat as THREE.MeshStandardMaterial;
-  if (std.map && typeof std.map.dispose === "function") {
+  if (std.map && !std.map.userData?.shared && typeof std.map.dispose === "function") {
     std.map.dispose();
   }
   mat.dispose();
@@ -78,7 +86,7 @@ function disposeMaterial(mat: THREE.Material): void {
 function disposeObject3D(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
+    if (mesh.geometry && !mesh.geometry.userData?.shared && typeof mesh.geometry.dispose === "function") {
       mesh.geometry.dispose();
     }
     const mat = mesh.material;
@@ -97,30 +105,50 @@ function getPartVisualSignature(part: PartInstance): string {
 }
 
 const DUPONT_GEO = new THREE.BoxGeometry(0.14, 0.34, 0.14);
-const PARTICLE_GEO = new THREE.SphereGeometry(0.11, 8, 8);
+DUPONT_GEO.userData.shared = true;
+const DUPONT_MAT = new THREE.MeshStandardMaterial({ color: 0x15171d, roughness: 0.65 });
+DUPONT_MAT.userData.shared = true;
+
+const PARTICLE_GEO = new THREE.SphereGeometry(0.11, 6, 6);
+PARTICLE_GEO.userData.shared = true;
+const MAX_PARTICLES = 32;
 
 export class WorkbenchViewport {
   private container: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(42, 1, 0.1, 200);
+  private camera = new THREE.PerspectiveCamera(42, 1, 0.1, 180);
   private controls: OrbitControls | null = null;
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
+  private pointerClientX = 0;
+  private pointerClientY = 0;
+  private hoverDirty = false;
+  private isOrbiting = false;
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
   private partHandles = new Map<string, PartMeshHandle>();
   private partVisualKeys = new Map<string, string>();
+  private animatedPartIds: string[] = [];
+  private cachedPinTargets: THREE.Object3D[] = [];
+  private cachedPartGroups: THREE.Object3D[] = [];
+
   private wireVisuals = new Map<string, WireVisual>();
+  private cachedWireMeshes: THREE.Object3D[] = [];
+  private dupontInstanced: THREE.InstancedMesh | null = null;
   private lastWireSignature = "";
   private lastFaultMarkerKey = "";
   private previewWireMesh: THREE.Mesh | null = null;
   private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.75 });
   private hoverHalo: THREE.Mesh;
   private faultPinMarkers = new THREE.Group();
-  private particleGroup = new THREE.Group();
-  private particles: FaultParticle[] = [];
+
+  // Zero-allocation instanced particle pools (2 draw calls total)
+  private smokeInstanced: THREE.InstancedMesh;
+  private sparkInstanced: THREE.InstancedMesh;
+  private particlePool: PooledParticle[] = [];
   private particleSpawnAccum = 0;
+  private particleDummy = new THREE.Object3D();
 
   private project: CircuitProject | null = null;
   private electrical: ElectricalReport | null = null;
@@ -142,6 +170,15 @@ export class WorkbenchViewport {
 
   private cameraLerpTarget: THREE.Vector3 | null = null;
   private cameraLerpPos: THREE.Vector3 | null = null;
+  private shadowsDirty = true;
+  private lastShadowUpdateMs = 0;
+
+  // Rolling FPS telemetry + adaptive DPR guard
+  private perfFrames = 0;
+  private perfRenderMsAccum = 0;
+  private perfWindowStart = 0;
+  private currentPixelRatio = 1.5;
+
   private rafId = 0;
   private clock = new THREE.Clock();
   private callbacks: ViewportCallbacks;
@@ -151,28 +188,27 @@ export class WorkbenchViewport {
     this.scene.background = new THREE.Color(0x08090c);
     this.scene.fog = new THREE.FogExp2(0x08090c, 0.012);
 
-    // 3-point studio bench lighting
-    const hemi = new THREE.HemisphereLight(0xe0ecff, 0x0b0d14, 0.9);
+    const hemi = new THREE.HemisphereLight(0xe0ecff, 0x0b0d14, 0.92);
     this.scene.add(hemi);
 
     const dir = new THREE.DirectionalLight(0xffffff, 1.3);
     dir.position.set(12, 22, 14);
     dir.castShadow = true;
-    dir.shadow.mapSize.set(2048, 2048);
-    dir.shadow.bias = -0.0004;
-    dir.shadow.camera.left = -24;
-    dir.shadow.camera.right = 24;
-    dir.shadow.camera.top = 24;
-    dir.shadow.camera.bottom = -24;
+    // 1024x1024 on-demand shadow map: crisp shadows with 4x lower fill cost than 2048x2048
+    dir.shadow.mapSize.set(1024, 1024);
+    dir.shadow.bias = -0.0005;
+    dir.shadow.camera.left = -22;
+    dir.shadow.camera.right = 22;
+    dir.shadow.camera.top = 22;
+    dir.shadow.camera.bottom = -22;
     this.scene.add(dir);
 
     const rim = new THREE.DirectionalLight(0x828fff, 0.42);
     rim.position.set(-14, 11, -14);
     this.scene.add(rim);
 
-    // Matte dark studio workbench table + dual grid
     const table = new THREE.Mesh(
-      new THREE.PlaneGeometry(80, 80),
+      new THREE.PlaneGeometry(76, 76),
       new THREE.MeshStandardMaterial({ color: 0x0c0e13, roughness: 0.9, metalness: 0.06 })
     );
     table.rotation.x = -Math.PI / 2;
@@ -184,7 +220,7 @@ export class WorkbenchViewport {
     this.scene.add(majorGrid);
 
     this.hoverHalo = new THREE.Mesh(
-      new THREE.RingGeometry(0.1, 0.18, 22),
+      new THREE.RingGeometry(0.1, 0.18, 18),
       new THREE.MeshBasicMaterial({ color: 0x828fff, side: THREE.DoubleSide })
     );
     this.hoverHalo.rotation.x = -Math.PI / 2;
@@ -192,7 +228,28 @@ export class WorkbenchViewport {
     this.scene.add(this.hoverHalo);
 
     this.scene.add(this.faultPinMarkers);
-    this.scene.add(this.particleGroup);
+
+    // Pre-allocated InstancedMesh particle pools (zero GC during burnout/shorts)
+    const smokeMat = new THREE.MeshBasicMaterial({ color: 0x454a57, transparent: true, opacity: 0.45 });
+    const sparkMat = new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.95 });
+    this.smokeInstanced = new THREE.InstancedMesh(PARTICLE_GEO, smokeMat, MAX_PARTICLES);
+    this.sparkInstanced = new THREE.InstancedMesh(PARTICLE_GEO, sparkMat, MAX_PARTICLES);
+    this.smokeInstanced.count = 0;
+    this.sparkInstanced.count = 0;
+    this.smokeInstanced.frustumCulled = false;
+    this.sparkInstanced.frustumCulled = false;
+    this.scene.add(this.smokeInstanced, this.sparkInstanced);
+
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      this.particlePool.push({
+        active: false,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        age: 0,
+        maxAge: 1,
+        kind: "smoke",
+      });
+    }
 
     this.camera.position.set(0, 15.5, 16.5);
     this.camera.lookAt(0, 0, 0);
@@ -200,31 +257,47 @@ export class WorkbenchViewport {
 
   mount(container: HTMLElement): void {
     this.container = container;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: "high-performance",
+      stencil: false,
+    });
+    this.currentPixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.renderer.setPixelRatio(this.currentPixelRatio);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.setSize(container.clientWidth || 800, container.clientHeight || 600);
     container.innerHTML = "";
     container.appendChild(this.renderer.domElement);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.07;
+    this.controls.dampingFactor = 0.08;
     this.controls.maxPolarAngle = Math.PI * 0.46;
     this.controls.minDistance = 4;
     this.controls.maxDistance = 46;
     this.controls.target.set(0, 0, 0);
+    this.controls.addEventListener("start", () => {
+      this.isOrbiting = true;
+      this.hoverHalo.visible = false;
+      this.callbacks.onHoverPin(null);
+    });
+    this.controls.addEventListener("end", () => {
+      this.isOrbiting = false;
+    });
 
     const dom = this.renderer.domElement;
-    dom.addEventListener("pointermove", this.handlePointerMove);
+    dom.addEventListener("pointermove", this.handlePointerMove, { passive: true });
     dom.addEventListener("pointerdown", this.handlePointerDown);
     window.addEventListener("pointerup", this.handlePointerUp);
     window.addEventListener("resize", this.resize);
 
     this.resize();
+    this.perfWindowStart = performance.now();
     this.clock.start();
     this.animate();
   }
@@ -242,15 +315,18 @@ export class WorkbenchViewport {
     this.partHandles.clear();
     this.partVisualKeys.clear();
     for (const wv of this.wireVisuals.values()) {
-      this.scene.remove(wv.group);
-      disposeObject3D(wv.group);
+      this.scene.remove(wv.tube);
+      disposeObject3D(wv.tube);
     }
     this.wireVisuals.clear();
-    for (const p of this.particles) {
-      this.particleGroup.remove(p.mesh);
-      disposeMaterial(p.mesh.material as THREE.Material);
+    if (this.dupontInstanced) {
+      this.scene.remove(this.dupontInstanced);
+      this.dupontInstanced.dispose();
+      this.dupontInstanced = null;
     }
-    this.particles = [];
+    this.scene.remove(this.smokeInstanced, this.sparkInstanced);
+    (this.smokeInstanced.material as THREE.Material).dispose();
+    (this.sparkInstanced.material as THREE.Material).dispose();
     for (const child of [...this.faultPinMarkers.children]) {
       this.faultPinMarkers.remove(child);
       disposeObject3D(child);
@@ -273,6 +349,27 @@ export class WorkbenchViewport {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
   };
+
+  private markShadowsDirty(): void {
+    this.shadowsDirty = true;
+  }
+
+  private rebuildRaycastCaches(): void {
+    const pins: THREE.Object3D[] = [];
+    const groups: THREE.Object3D[] = [];
+    const animIds: string[] = [];
+    for (const h of this.partHandles.values()) {
+      groups.push(h.group);
+      for (const pm of h.pinMeshes.values()) pins.push(pm);
+      if (h.breadboardInstanced) pins.push(h.breadboardInstanced);
+      if (h.partType !== "breadboard-half") {
+        animIds.push(h.partId);
+      }
+    }
+    this.cachedPinTargets = pins;
+    this.cachedPartGroups = groups;
+    this.animatedPartIds = animIds;
+  }
 
   setMode(mode: InteractionMode): void {
     this.mode = mode;
@@ -338,6 +435,7 @@ export class WorkbenchViewport {
     this.electrical = electrical;
 
     const nextIds = new Set(project.parts.map((p) => p.id));
+    let structureChanged = false;
 
     for (const [id, handle] of this.partHandles.entries()) {
       if (!nextIds.has(id)) {
@@ -345,10 +443,11 @@ export class WorkbenchViewport {
         disposeObject3D(handle.group);
         this.partHandles.delete(id);
         this.partVisualKeys.delete(id);
+        structureChanged = true;
       }
     }
 
-    const t = this.clock.getElapsedTime();
+    const t = this.clock.elapsedTime;
     for (const part of project.parts) {
       const visKey = getPartVisualSignature(part);
       const existing = this.partHandles.get(part.id);
@@ -359,7 +458,6 @@ export class WorkbenchViewport {
         }
         const handle = buildPartMesh(part);
         handle.selectionRing.visible = part.id === this.selectedPartId;
-        // Subtle drop-in settle physics when spawning a brand-new part onto the bench
         if (!isInitialLoad && !existing) {
           handle.dropSpring = { value: 1.4, velocity: 0 };
           handle.group.position.y = 1.4;
@@ -368,12 +466,21 @@ export class WorkbenchViewport {
         this.partHandles.set(part.id, handle);
         this.partVisualKeys.set(part.id, visKey);
         updatePartVisual(handle, part, this.sim, electrical, t, 1 / 60);
+        structureChanged = true;
       } else {
-        existing.group.position.x = part.x;
-        existing.group.position.z = part.z;
+        if (existing.group.position.x !== part.x || existing.group.position.z !== part.z) {
+          existing.group.position.x = part.x;
+          existing.group.position.z = part.z;
+          this.markShadowsDirty();
+        }
         existing.selectionRing.visible = part.id === this.selectedPartId;
         updatePartVisual(existing, part, this.sim, electrical, t, 1 / 60);
       }
+    }
+
+    if (structureChanged) {
+      this.rebuildRaycastCaches();
+      this.markShadowsDirty();
     }
 
     const wireSig =
@@ -383,6 +490,7 @@ export class WorkbenchViewport {
     if (wireSig !== this.lastWireSignature) {
       this.lastWireSignature = wireSig;
       this.rebuildWires();
+      this.markShadowsDirty();
     }
 
     this.applyFaultHighlights();
@@ -391,12 +499,6 @@ export class WorkbenchViewport {
   updateVisuals(sim: SimulationSnapshot | null, electrical: ElectricalReport): void {
     this.sim = sim;
     this.electrical = electrical;
-    if (!this.project) return;
-    const t = this.clock.getElapsedTime();
-    for (const part of this.project.parts) {
-      const h = this.partHandles.get(part.id);
-      if (h) updatePartVisual(h, part, sim, electrical, t, 1 / 60);
-    }
     this.applyFaultHighlights();
   }
 
@@ -439,25 +541,31 @@ export class WorkbenchViewport {
       { x: end.x, y: end.y + 0.24, z: end.z },
       archH,
       { x: swayX, y: 0, z: swayZ },
-      24
+      14
     );
     const vecs = rawPts.map((p) => new THREE.Vector3(p.x, p.y, p.z));
     const curve = new THREE.CatmullRomCurve3(vecs);
-    return new THREE.TubeGeometry(curve, 26, 0.052, 8, false);
+    return new THREE.TubeGeometry(curve, 16, 0.052, 6, false);
   }
 
   private rebuildWires(): void {
     const prevSways = new Map<string, { swayX: SpringState; swayZ: SpringState }>();
     for (const [id, wv] of this.wireVisuals.entries()) {
       prevSways.set(id, { swayX: wv.swayX, swayZ: wv.swayZ });
-      this.scene.remove(wv.group);
-      disposeObject3D(wv.group);
+      this.scene.remove(wv.tube);
+      disposeObject3D(wv.tube);
     }
     this.wireVisuals.clear();
-    if (!this.project) return;
+    if (this.dupontInstanced) {
+      this.scene.remove(this.dupontInstanced);
+      this.dupontInstanced.dispose();
+      this.dupontInstanced = null;
+    }
+    this.cachedWireMeshes = [];
+    if (!this.project || this.project.wires.length === 0) return;
 
     const partMap = new Map(this.project.parts.map((p) => [p.id, p]));
-    const dupontMat = new THREE.MeshStandardMaterial({ color: 0x15171d, roughness: 0.65 });
+    const bootPositions: THREE.Vector3[] = [];
 
     for (const w of this.project.wires) {
       const a = parsePinKey(w.from);
@@ -472,7 +580,6 @@ export class WorkbenchViewport {
       const swayX = saved?.swayX ?? { value: 0, velocity: 0 };
       const swayZ = saved?.swayZ ?? { value: 0, velocity: 0 };
 
-      const wGroup = new THREE.Group();
       const geo = this.buildCatenaryTubeGeometry(start, end, swayX.value, swayZ.value);
       const mat = new THREE.MeshStandardMaterial({
         color: w.color,
@@ -482,21 +589,31 @@ export class WorkbenchViewport {
       const tube = new THREE.Mesh(geo, mat);
       tube.castShadow = true;
       tube.userData = { kind: "wire", wireId: w.id, baseColor: w.color };
-      wGroup.add(tube);
+      this.scene.add(tube);
 
-      // Black DuPont connector boots plugged vertically onto both pins
-      const bootA = new THREE.Mesh(DUPONT_GEO, dupontMat.clone());
-      bootA.position.set(start.x, start.y + 0.15, start.z);
-      bootA.userData = { kind: "wire", wireId: w.id };
-      const bootB = new THREE.Mesh(DUPONT_GEO, dupontMat.clone());
-      bootB.position.set(end.x, end.y + 0.15, end.z);
-      bootB.userData = { kind: "wire", wireId: w.id };
-      wGroup.add(bootA, bootB);
+      bootPositions.push(
+        new THREE.Vector3(start.x, start.y + 0.15, start.z),
+        new THREE.Vector3(end.x, end.y + 0.15, end.z)
+      );
 
-      this.scene.add(wGroup);
-      this.wireVisuals.set(w.id, { group: wGroup, tube, swayX, swayZ, startPos: start, endPos: end });
+      this.wireVisuals.set(w.id, { tube, swayX, swayZ, startPos: start, endPos: end });
+      this.cachedWireMeshes.push(tube);
     }
-    dupontMat.dispose();
+
+    // Single InstancedMesh for ALL DuPont wire boots (1 draw call instead of 2*N)
+    if (bootPositions.length > 0) {
+      const inst = new THREE.InstancedMesh(DUPONT_GEO, DUPONT_MAT, bootPositions.length);
+      const dummy = new THREE.Object3D();
+      bootPositions.forEach((pos, idx) => {
+        dummy.position.copy(pos);
+        dummy.updateMatrix();
+        inst.setMatrixAt(idx, dummy.matrix);
+      });
+      inst.instanceMatrix.needsUpdate = true;
+      this.scene.add(inst);
+      this.dupontInstanced = inst;
+    }
+
     this.refreshWireHighlight();
   }
 
@@ -506,8 +623,8 @@ export class WorkbenchViewport {
       if (w.from.startsWith(`${partId}:`) || w.to.startsWith(`${partId}:`)) {
         const wv = this.wireVisuals.get(w.id);
         if (wv) {
-          wv.swayX.velocity = Math.max(-5, Math.min(5, wv.swayX.velocity - impulseX * 12));
-          wv.swayZ.velocity = Math.max(-5, Math.min(5, wv.swayZ.velocity - impulseZ * 12));
+          wv.swayX.velocity = Math.max(-4, Math.min(4, wv.swayX.velocity - impulseX * 10));
+          wv.swayZ.velocity = Math.max(-4, Math.min(4, wv.swayZ.velocity - impulseZ * 10));
         }
       }
     }
@@ -572,7 +689,7 @@ export class WorkbenchViewport {
           if (!p) continue;
           const pos = getPinWorldPos(p, pinId);
           const ring = new THREE.Mesh(
-            new THREE.RingGeometry(0.14, 0.25, 20),
+            new THREE.RingGeometry(0.14, 0.25, 16),
             new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide })
           );
           ring.rotation.x = -Math.PI / 2;
@@ -585,82 +702,73 @@ export class WorkbenchViewport {
     this.refreshWireHighlight();
   }
 
-  private spawnFaultParticle(pos: THREE.Vector3, kind: "smoke" | "spark"): void {
-    if (this.particles.length >= 44) return;
-    const mat = new THREE.MeshBasicMaterial({
-      color: kind === "smoke" ? 0x3b3f4a : 0xf97316,
-      transparent: true,
-      opacity: kind === "smoke" ? 0.52 : 0.95,
-    });
-    const mesh = new THREE.Mesh(PARTICLE_GEO, mat);
-    mesh.position.copy(pos);
-    const scale = kind === "smoke" ? 0.9 : 0.42;
-    mesh.scale.set(scale, scale, scale);
-    this.particleGroup.add(mesh);
-
-    const vel =
-      kind === "smoke"
-        ? new THREE.Vector3((Math.random() - 0.5) * 0.35, 0.9 + Math.random() * 0.5, (Math.random() - 0.5) * 0.35)
-        : new THREE.Vector3((Math.random() - 0.5) * 2.4, 1.5 + Math.random() * 1.4, (Math.random() - 0.5) * 2.4);
-
-    this.particles.push({
-      mesh,
-      vel,
-      age: 0,
-      maxAge: kind === "smoke" ? 1.4 : 0.45,
-      kind,
-    });
+  private spawnFaultParticle(x: number, y: number, z: number, kind: "smoke" | "spark"): void {
+    const slot = this.particlePool.find((p) => !p.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.kind = kind;
+    slot.age = 0;
+    slot.maxAge = kind === "smoke" ? 1.35 : 0.45;
+    slot.pos.set(x, y, z);
+    if (kind === "smoke") {
+      slot.vel.set((Math.random() - 0.5) * 0.35, 0.9 + Math.random() * 0.5, (Math.random() - 0.5) * 0.35);
+    } else {
+      slot.vel.set((Math.random() - 0.5) * 2.4, 1.5 + Math.random() * 1.4, (Math.random() - 0.5) * 2.4);
+    }
   }
 
   private stepParticles(dt: number): void {
-    // Emit smoke/sparks from burned-out LEDs and active short circuits
     if (this.project && this.electrical) {
       this.particleSpawnAccum += dt;
-      if (this.particleSpawnAccum >= 0.14) {
+      if (this.particleSpawnAccum >= 0.16) {
         this.particleSpawnAccum = 0;
         for (const p of this.project.parts) {
           const st = this.electrical.componentStates[p.id];
           if (p.type === "led" && st?.burnedOut) {
-            this.spawnFaultParticle(new THREE.Vector3(p.x, 0.88, p.z), "smoke");
-            if (Math.random() < 0.35) {
-              this.spawnFaultParticle(new THREE.Vector3(p.x, 0.78, p.z), "spark");
-            }
+            this.spawnFaultParticle(p.x, 0.88, p.z, "smoke");
+            if (Math.random() < 0.35) this.spawnFaultParticle(p.x, 0.78, p.z, "spark");
           }
         }
         for (const d of this.electrical.diagnostics) {
           if (d.code === "SHORT_CIRCUIT" && d.partIds[0]) {
             const p = this.project.parts.find((x) => x.id === d.partIds[0]);
-            if (p && Math.random() < 0.5) {
-              this.spawnFaultParticle(new THREE.Vector3(p.x, 1.0, p.z), "spark");
-            }
+            if (p && Math.random() < 0.45) this.spawnFaultParticle(p.x, 1.0, p.z, "spark");
           }
         }
       }
     }
 
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const pt = this.particles[i]!;
+    let smokeCount = 0;
+    let sparkCount = 0;
+    const dummy = this.particleDummy;
+
+    for (const pt of this.particlePool) {
+      if (!pt.active) continue;
       pt.age += dt;
       if (pt.age >= pt.maxAge) {
-        this.particleGroup.remove(pt.mesh);
-        disposeMaterial(pt.mesh.material as THREE.Material);
-        this.particles.splice(i, 1);
+        pt.active = false;
         continue;
       }
       const frac = pt.age / pt.maxAge;
       if (pt.kind === "spark") {
-        pt.vel.y -= 6.5 * dt; // Gravity on sparks
+        pt.vel.y -= 6.5 * dt;
       }
-      pt.mesh.position.addScaledVector(pt.vel, dt);
-      const mat = pt.mesh.material as THREE.MeshBasicMaterial;
+      pt.pos.addScaledVector(pt.vel, dt);
+      dummy.position.copy(pt.pos);
+      const s = pt.kind === "smoke" ? (0.9 + frac * 1.8) * (1 - frac * 0.4) : 0.45 * (1 - frac);
+      dummy.scale.set(s, s, s);
+      dummy.updateMatrix();
       if (pt.kind === "smoke") {
-        const s = 0.9 + frac * 1.9;
-        pt.mesh.scale.set(s, s, s);
-        mat.opacity = (1 - frac) * 0.45;
+        this.smokeInstanced.setMatrixAt(smokeCount++, dummy.matrix);
       } else {
-        mat.opacity = 1 - frac;
+        this.sparkInstanced.setMatrixAt(sparkCount++, dummy.matrix);
       }
     }
+
+    this.smokeInstanced.count = smokeCount;
+    this.sparkInstanced.count = sparkCount;
+    if (smokeCount > 0) this.smokeInstanced.instanceMatrix.needsUpdate = true;
+    if (sparkCount > 0) this.sparkInstanced.instanceMatrix.needsUpdate = true;
   }
 
   private updatePointer(ev: PointerEvent): void {
@@ -668,17 +776,14 @@ export class WorkbenchViewport {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.pointerClientX = ev.clientX;
+    this.pointerClientY = ev.clientY;
   }
 
   private pickPin(): { partId: string; pinId: string; worldPos: THREE.Vector3 } | null {
-    if (!this.project) return null;
+    if (!this.project || this.cachedPinTargets.length === 0) return null;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const targets: THREE.Object3D[] = [];
-    for (const h of this.partHandles.values()) {
-      for (const pm of h.pinMeshes.values()) targets.push(pm);
-      if (h.breadboardInstanced) targets.push(h.breadboardInstanced);
-    }
-    const hits = this.raycaster.intersectObjects(targets, true);
+    const hits = this.raycaster.intersectObjects(this.cachedPinTargets, true);
     for (const hit of hits) {
       const ud = hit.object.userData;
       if (ud?.kind === "pin") {
@@ -695,9 +800,9 @@ export class WorkbenchViewport {
   }
 
   private pickInteractive(): { action: string; partId: string } | null {
+    if (this.cachedPartGroups.length === 0) return null;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const groups = Array.from(this.partHandles.values()).map((h) => h.group);
-    const hits = this.raycaster.intersectObjects(groups, true);
+    const hits = this.raycaster.intersectObjects(this.cachedPartGroups, true);
     for (const hit of hits) {
       const ud = hit.object.userData;
       if (ud?.kind === "part-interactive" && ud.action && ud.partId) {
@@ -708,9 +813,9 @@ export class WorkbenchViewport {
   }
 
   private pickWire(): string | null {
+    if (this.cachedWireMeshes.length === 0) return null;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const targets = Array.from(this.wireVisuals.values()).map((wv) => wv.tube);
-    const hits = this.raycaster.intersectObjects(targets, false);
+    const hits = this.raycaster.intersectObjects(this.cachedWireMeshes, false);
     if (hits.length > 0) {
       return (hits[0]!.object.userData?.wireId as string) ?? null;
     }
@@ -718,10 +823,9 @@ export class WorkbenchViewport {
   }
 
   private pickPart(): PartInstance | null {
-    if (!this.project) return null;
+    if (!this.project || this.cachedPartGroups.length === 0) return null;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const groups = Array.from(this.partHandles.values()).map((h) => h.group);
-    const hits = this.raycaster.intersectObjects(groups, true);
+    const hits = this.raycaster.intersectObjects(this.cachedPartGroups, true);
     for (const hit of hits) {
       let cur: THREE.Object3D | null = hit.object;
       while (cur) {
@@ -740,50 +844,7 @@ export class WorkbenchViewport {
     return this.raycaster.ray.intersectPlane(this.groundPlane, pt) ? pt : null;
   }
 
-  private handlePointerMove = (ev: PointerEvent): void => {
-    this.updatePointer(ev);
-
-    if (this.draggingPot) {
-      const dx = (ev.clientX - this.draggingPot.startX) / 140;
-      const nextPos = Math.max(0, Math.min(1, this.draggingPot.startPos + dx));
-      this.callbacks.onPotChange(this.draggingPot.partId, nextPos);
-      return;
-    }
-
-    // Dragging HC-SR04 3D obstacle target paddle along sensor's local -Z axis
-    if (this.draggingSonarId && this.project) {
-      const part = this.project.parts.find((p) => p.id === this.draggingSonarId);
-      const handle = this.partHandles.get(this.draggingSonarId);
-      const pt = this.getGroundPoint();
-      if (part && handle && pt) {
-        const local = handle.group.worldToLocal(pt.clone());
-        const distCm = localZToSonarDistance(local.z);
-        this.callbacks.onSonarDistanceChange(this.draggingSonarId, distCm);
-      }
-      return;
-    }
-
-    if (this.draggingPartId && !this.running) {
-      const pt = this.getGroundPoint();
-      if (pt) {
-        const nx = snapToGrid(pt.x + this.dragOffset.x);
-        const nz = snapToGrid(pt.z + this.dragOffset.z);
-        const dx = nx - this.lastDragPos.x;
-        const dz = nz - this.lastDragPos.y;
-        if (Math.abs(dx) > 0.001 || Math.abs(dz) > 0.001) {
-          this.exciteConnectedWires(this.draggingPartId, dx, dz);
-          this.lastDragPos.set(nx, nz);
-        }
-        const handle = this.partHandles.get(this.draggingPartId);
-        if (handle) {
-          handle.group.position.x = nx;
-          handle.group.position.z = nz;
-        }
-        this.callbacks.onMovePart(this.draggingPartId, nx, nz);
-      }
-      return;
-    }
-
+  private processHoverOncePerFrame(): void {
     const pinHit = this.pickPin();
     if (pinHit && this.project) {
       const part = this.project.parts.find((p) => p.id === pinHit.partId);
@@ -800,8 +861,8 @@ export class WorkbenchViewport {
           role: pinDef.role,
           maxVoltage: pinDef.maxVoltage,
           liveVoltage: this.electrical?.pinVoltages[pk] ?? null,
-          screenX: ev.clientX,
-          screenY: ev.clientY,
+          screenX: this.pointerClientX,
+          screenY: this.pointerClientY,
         });
       }
     } else {
@@ -828,6 +889,55 @@ export class WorkbenchViewport {
         }
       }
     }
+  }
+
+  private handlePointerMove = (ev: PointerEvent): void => {
+    this.updatePointer(ev);
+
+    if (this.draggingPot) {
+      const dx = (ev.clientX - this.draggingPot.startX) / 140;
+      const nextPos = Math.max(0, Math.min(1, this.draggingPot.startPos + dx));
+      this.callbacks.onPotChange(this.draggingPot.partId, nextPos);
+      return;
+    }
+
+    if (this.draggingSonarId && this.project) {
+      const part = this.project.parts.find((p) => p.id === this.draggingSonarId);
+      const handle = this.partHandles.get(this.draggingSonarId);
+      const pt = this.getGroundPoint();
+      if (part && handle && pt) {
+        const local = handle.group.worldToLocal(pt.clone());
+        const distCm = localZToSonarDistance(local.z);
+        this.callbacks.onSonarDistanceChange(this.draggingSonarId, distCm);
+      }
+      return;
+    }
+
+    if (this.draggingPartId && !this.running) {
+      const pt = this.getGroundPoint();
+      if (pt) {
+        const nx = snapToGrid(pt.x + this.dragOffset.x);
+        const nz = snapToGrid(pt.z + this.dragOffset.z);
+        const dx = nx - this.lastDragPos.x;
+        const dz = nz - this.lastDragPos.y;
+        if (Math.abs(dx) > 0.001 || Math.abs(dz) > 0.001) {
+          this.exciteConnectedWires(this.draggingPartId, dx, dz);
+          this.lastDragPos.set(nx, nz);
+          const handle = this.partHandles.get(this.draggingPartId);
+          if (handle) {
+            handle.group.position.x = nx;
+            handle.group.position.z = nz;
+          }
+          this.callbacks.onMovePart(this.draggingPartId, nx, nz);
+        }
+      }
+      return;
+    }
+
+    // Defer hover raycasting to once per animation frame (never 250 Hz pointermove storms)
+    if (!this.isOrbiting) {
+      this.hoverDirty = true;
+    }
   };
 
   private handlePointerDown = (ev: PointerEvent): void => {
@@ -836,7 +946,6 @@ export class WorkbenchViewport {
     this.cameraLerpTarget = null;
     this.cameraLerpPos = null;
 
-    // Interactive 3D actuators (buttons, pots, sonar obstacle target, board reset, PSU rocker switch)
     const inter = this.pickInteractive();
     if (inter) {
       if (inter.action === "drag-sonar-target") {
@@ -943,10 +1052,15 @@ export class WorkbenchViewport {
 
   private animate = (): void => {
     this.rafId = requestAnimationFrame(this.animate);
+    const frameStart = performance.now();
     const dt = Math.min(0.05, this.clock.getDelta() || 1 / 60);
     const t = this.clock.elapsedTime;
 
-    // Smooth damped camera framing
+    if (this.hoverDirty && !this.isOrbiting) {
+      this.hoverDirty = false;
+      this.processHoverOncePerFrame();
+    }
+
     if (this.cameraLerpTarget && this.controls) {
       const alpha = 1 - Math.exp(-8 * dt);
       this.controls.target.lerp(this.cameraLerpTarget, alpha);
@@ -962,40 +1076,46 @@ export class WorkbenchViewport {
       }
     }
 
-    // Pulse fault rings + step smooth per-part physics (servos, buttons, pots, drop-settle, rotation)
     const pulseOpacity = 0.55 + 0.4 * Math.sin(t * 5);
     if (this.project && this.electrical) {
-      for (const p of this.project.parts) {
-        const h = this.partHandles.get(p.id);
-        if (!h) continue;
+      const partMap = new Map(this.project.parts.map((p) => [p.id, p]));
+      for (const h of this.partHandles.values()) {
+        const p = partMap.get(h.partId);
+        if (!p) continue;
         if (h.faultRing.visible) {
           (h.faultRing.material as THREE.MeshBasicMaterial).opacity = pulseOpacity;
         }
-        // Drop-in settle spring
         if (h.dropSpring.value !== 0 || h.dropSpring.velocity !== 0) {
           const y = stepSpring(h.dropSpring, 0, 260, 20, dt);
           h.group.position.y = Math.max(0, y);
+          this.markShadowsDirty();
         }
-        // Smooth shortest-arc 90-deg rotation spring
         const deltaDeg = shortestAngleDeltaDeg(h.rotSpring.value, p.rotationY);
         if (Math.abs(deltaDeg) > 0.05 || Math.abs(h.rotSpring.velocity) > 0.1) {
           const deg = stepSpring(h.rotSpring, h.rotSpring.value + deltaDeg, 260, 24, dt);
           h.group.rotation.y = (deg * Math.PI) / 180;
+          this.markShadowsDirty();
         }
-        updatePartVisual(h, p, this.sim, this.electrical, t, dt);
+      }
+      // Only tick visual animations on non-static parts (skips breadboard)
+      for (const id of this.animatedPartIds) {
+        const h = this.partHandles.get(id);
+        const p = partMap.get(id);
+        if (h && p) {
+          updatePartVisual(h, p, this.sim, this.electrical, t, dt);
+        }
       }
     }
 
-    // Step damped spring sway on any excited jumper wires
     for (const wv of this.wireVisuals.values()) {
       const active =
-        Math.abs(wv.swayX.value) > 0.002 ||
-        Math.abs(wv.swayX.velocity) > 0.01 ||
-        Math.abs(wv.swayZ.value) > 0.002 ||
-        Math.abs(wv.swayZ.velocity) > 0.01;
+        Math.abs(wv.swayX.value) > 0.008 ||
+        Math.abs(wv.swayX.velocity) > 0.02 ||
+        Math.abs(wv.swayZ.value) > 0.008 ||
+        Math.abs(wv.swayZ.velocity) > 0.02;
       if (active) {
-        const sx = stepSpring(wv.swayX, 0, 120, 10, dt);
-        const sz = stepSpring(wv.swayZ, 0, 120, 10, dt);
+        const sx = stepSpring(wv.swayX, 0, 120, 12, dt);
+        const sz = stepSpring(wv.swayZ, 0, 120, 12, dt);
         const nextGeo = this.buildCatenaryTubeGeometry(wv.startPos, wv.endPos, sx, sz);
         wv.tube.geometry.dispose();
         wv.tube.geometry = nextGeo;
@@ -1006,7 +1126,35 @@ export class WorkbenchViewport {
 
     this.controls?.update();
     if (this.renderer) {
+      // Update shadow map only when geometry actually moved (throttled to <= 15 Hz during drag)
+      if (this.shadowsDirty && frameStart - this.lastShadowUpdateMs >= 66) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowsDirty = false;
+        this.lastShadowUpdateMs = frameStart;
+      }
       this.renderer.render(this.scene, this.camera);
+    }
+
+    // Rolling 0.5s FPS & CPU frame-time meter + adaptive DPR guard
+    const renderMs = performance.now() - frameStart;
+    this.perfFrames++;
+    this.perfRenderMsAccum += renderMs;
+    const elapsedWindow = performance.now() - this.perfWindowStart;
+    if (elapsedWindow >= 500) {
+      const fps = Math.round((this.perfFrames * 1000) / elapsedWindow);
+      const avgMs = Number((this.perfRenderMsAccum / this.perfFrames).toFixed(1));
+      if (this.renderer && avgMs > 10 && this.currentPixelRatio > 1) {
+        this.currentPixelRatio = 1;
+        this.renderer.setPixelRatio(1);
+      }
+      this.callbacks.onPerfStats?.({
+        fps,
+        frameMs: avgMs,
+        drawCalls: this.renderer?.info.render.calls ?? 0,
+      });
+      this.perfFrames = 0;
+      this.perfRenderMsAccum = 0;
+      this.perfWindowStart = performance.now();
     }
   };
 }

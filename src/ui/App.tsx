@@ -16,6 +16,7 @@ import {
   WorkbenchViewport,
   type HoverPinInfo,
   type InteractionMode,
+  type PerformanceStats,
 } from "../viewport/workbench-viewport";
 import type { WirelessHubSnapshot } from "../wireless/hub";
 import { CatalogRail } from "./CatalogRail";
@@ -52,10 +53,13 @@ export const App: React.FC = () => {
   const [activeBoardId, setActiveBoardId] = useState<string | null>("uno1");
   const [activeTab, setActiveTab] = useState<InspectorTab>("code");
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
-  const [hoverPin, setHoverPin] = useState<HoverPinInfo | null>(null);
   const [focusedDiagId, setFocusedDiagId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [buzzerMuted, setBuzzerMuted] = useState(true);
+
+  // Imperative DOM refs for high-frequency hover tooltip & FPS badge (zero React re-renders!)
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const fpsBadgeRef = useRef<HTMLDivElement>(null);
 
   const runnerRef = useRef<SimulationRunner | null>(null);
   if (!runnerRef.current) {
@@ -84,16 +88,43 @@ export const App: React.FC = () => {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Subscribe to SimulationRunner and VirtualWirelessHub updates
+  // Subscribe to SimulationRunner and VirtualWirelessHub updates:
+  // Push straight to Three.js at 60 fps while throttling React UI reconciliation to ~15 Hz
   useEffect(() => {
-    const unsubSim = runner.onUpdate((nextSnap) => {
-      setSim(nextSnap);
+    let lastReactSyncMs = 0;
+    let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+    let latestSnap: SimulationSnapshot | null = null;
+
+    const flushReact = () => {
+      pendingTimer = null;
+      if (!latestSnap) return;
+      lastReactSyncMs = performance.now();
+      setSim(latestSnap);
       setWirelessSnap(runner.getWirelessHub().getSnapshot());
+    };
+
+    const unsubSim = runner.onUpdate((nextSnap) => {
+      latestSnap = nextSnap;
+      // Zero-latency imperative push to WebGL viewport
+      viewportRef.current?.updateVisuals(nextSnap, nextSnap.electrical);
+      const now = performance.now();
+      if (!nextSnap.running || now - lastReactSyncMs >= 66) {
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          pendingTimer = null;
+        }
+        flushReact();
+      } else if (!pendingTimer) {
+        pendingTimer = setTimeout(flushReact, 66 - (now - lastReactSyncMs));
+      }
     });
+
     const unsubHub = runner.getWirelessHub().onChange(() => {
       setWirelessSnap(runner.getWirelessHub().getSnapshot());
     });
+
     return () => {
+      if (pendingTimer) clearTimeout(pendingTimer);
       unsubSim();
       unsubHub();
       runner.dispose();
@@ -219,6 +250,50 @@ export const App: React.FC = () => {
     [runner]
   );
 
+  const handleHoverPin = useCallback((info: HoverPinInfo | null) => {
+    const el = tooltipRef.current;
+    if (!el) return;
+    if (!info) {
+      el.style.display = "none";
+      return;
+    }
+    el.style.display = "flex";
+    el.style.transform = `translate3d(${info.screenX + 14}px, ${info.screenY - 12}px, 0)`;
+    const nodes: HTMLElement[] = [];
+    const strong = document.createElement("strong");
+    strong.textContent = info.partLabel;
+    nodes.push(strong);
+
+    const pinSpan = document.createElement("span");
+    pinSpan.textContent = info.pinLabel;
+    nodes.push(pinSpan);
+
+    const roleSpan = document.createElement("span");
+    roleSpan.className = "pin-tooltip-muted";
+    roleSpan.textContent = info.role;
+    nodes.push(roleSpan);
+
+    if (info.maxVoltage !== undefined) {
+      const maxSpan = document.createElement("span");
+      maxSpan.className = "pin-tooltip-muted";
+      maxSpan.textContent = `max ${info.maxVoltage}V`;
+      nodes.push(maxSpan);
+    }
+
+    const liveSpan = document.createElement("span");
+    liveSpan.style.color = "var(--primary-hover)";
+    liveSpan.textContent = info.liveVoltage !== null ? `${info.liveVoltage.toFixed(2)}V` : "Float";
+    nodes.push(liveSpan);
+
+    el.replaceChildren(...nodes);
+  }, []);
+
+  const handlePerfStats = useCallback((stats: PerformanceStats) => {
+    const el = fpsBadgeRef.current;
+    if (!el) return;
+    el.textContent = `${stats.fps} FPS · ${stats.frameMs} ms · ${stats.drawCalls} dc`;
+  }, []);
+
   useEffect(() => {
     const host = viewportHostRef.current;
     if (!host) return;
@@ -236,12 +311,13 @@ export const App: React.FC = () => {
       onSelectWire: setSelectedWireId,
       onMovePart: handleMovePart,
       onCreateWire: handleCreateWire,
-      onHoverPin: setHoverPin,
+      onHoverPin: handleHoverPin,
       onButtonChange: handleButtonChange,
       onPotChange: handlePotChange,
       onResetBoard: handleResetBoard,
       onToggleSupply: handleToggleSupply,
       onSonarDistanceChange: handleSonarDistanceChange,
+      onPerfStats: handlePerfStats,
     });
     vp.mount(host);
     viewportRef.current = vp;
@@ -252,11 +328,13 @@ export const App: React.FC = () => {
   }, [
     handleMovePart,
     handleCreateWire,
+    handleHoverPin,
     handleButtonChange,
     handlePotChange,
     handleResetBoard,
     handleToggleSupply,
     handleSonarDistanceChange,
+    handlePerfStats,
   ]);
 
   // Sync project, selection, mode, and live visuals to Three.js viewport
@@ -469,22 +547,11 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {hoverPin && (
-            <div
-              className="pin-tooltip"
-              style={{ left: hoverPin.screenX + 14, top: hoverPin.screenY - 12 }}
-            >
-              <strong>{hoverPin.partLabel}</strong>
-              <span>{hoverPin.pinLabel}</span>
-              <span className="pin-tooltip-muted">{hoverPin.role}</span>
-              {hoverPin.maxVoltage !== undefined && (
-                <span className="pin-tooltip-muted">max {hoverPin.maxVoltage}V</span>
-              )}
-              <span style={{ color: "var(--primary-hover)" }}>
-                {hoverPin.liveVoltage !== null ? `${hoverPin.liveVoltage.toFixed(2)}V` : "Float"}
-              </span>
-            </div>
-          )}
+          <div ref={fpsBadgeRef} className="fps-badge" title="Live WebGL frame rate, CPU frame time, and draw calls">
+            60 FPS
+          </div>
+
+          <div ref={tooltipRef} className="pin-tooltip" style={{ display: "none", left: 0, top: 0 }} />
 
           <SelectionBar
             running={running}

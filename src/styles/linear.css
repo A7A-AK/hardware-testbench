@@ -401,6 +401,21 @@ textarea {
   pointer-events: none;
 }
 
+.fps-badge {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 15;
+  background: rgba(15, 16, 17, 0.85);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-pill);
+  padding: 3px 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-subtle);
+  pointer-events: none;
+}
+
 .selection-bar {
   position: absolute;
   left: 14px;
