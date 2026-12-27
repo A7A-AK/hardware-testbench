@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "hardware-testbench",
+  "compatibility_date": "2026-12-28",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "base_path": "/testbench",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [
+    {
+      "pattern": "ammark.dev/testbench",
+      "zone_name": "ammark.dev"
+    },
+    {
+      "pattern": "ammark.dev/testbench/*",
+      "zone_name": "ammark.dev"
+    }
+  ]
+}
