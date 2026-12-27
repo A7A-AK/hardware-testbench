@@ -1,0 +1,561 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getPartDef, isBoardType } from "../catalog/parts";
+import { parseProject, serializeProject } from "../catalog/serialize";
+import { evaluateCircuit } from "../electrical/erc";
+import { createEmptyProject, getPresetById } from "../examples/presets";
+import { SimulationRunner } from "../runtime/board-runtime";
+import type {
+  CircuitProject,
+  ElectricalDiagnostic,
+  PartInstance,
+  PartType,
+  SimulationSnapshot,
+} from "../types/circuit";
+import { snapToGrid } from "../viewport/meshes";
+import {
+  WorkbenchViewport,
+  type HoverPinInfo,
+  type InteractionMode,
+} from "../viewport/workbench-viewport";
+import type { WirelessHubSnapshot } from "../wireless/hub";
+import { CatalogRail } from "./CatalogRail";
+import { CodeTab } from "./CodeTab";
+import { ElectricalTab } from "./ElectricalTab";
+import { MonitorTab } from "./MonitorTab";
+import { SelectionBar } from "./SelectionBar";
+import { TopBar } from "./TopBar";
+import { WirelessTab } from "./WirelessTab";
+
+type InspectorTab = "code" | "electrical" | "monitor" | "wireless";
+
+function findOpenBenchSlot(parts: PartInstance[]): { x: number; z: number } {
+  for (let ring = 0; ring < 10; ring++) {
+    for (let dx = -ring; dx <= ring; dx++) {
+      for (let dz = -ring; dz <= ring; dz++) {
+        const cx = snapToGrid(dx * 3.556);
+        const cz = snapToGrid(dz * 3.556);
+        const overlaps = parts.some((p) => Math.hypot(p.x - cx, p.z - cz) < 2.8);
+        if (!overlaps) return { x: cx, z: cz };
+      }
+    }
+  }
+  return { x: 0, z: snapToGrid(parts.length * 1.5) };
+}
+
+export const App: React.FC = () => {
+  const [presetId, setPresetId] = useState("uno-servo-led");
+  const [project, setProject] = useState<CircuitProject>(() => getPresetById("uno-servo-led"));
+  const [mode, setMode] = useState<InteractionMode>("select");
+  const [wireColor, setWireColor] = useState("#3b82f6");
+  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
+  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [activeBoardId, setActiveBoardId] = useState<string | null>("uno1");
+  const [activeTab, setActiveTab] = useState<InspectorTab>("code");
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [hoverPin, setHoverPin] = useState<HoverPinInfo | null>(null);
+  const [focusedDiagId, setFocusedDiagId] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [buzzerMuted, setBuzzerMuted] = useState(true);
+
+  const runnerRef = useRef<SimulationRunner | null>(null);
+  if (!runnerRef.current) {
+    runnerRef.current = new SimulationRunner();
+  }
+  const runner = runnerRef.current;
+
+  const [sim, setSim] = useState<SimulationSnapshot | null>(null);
+  const [wirelessSnap, setWirelessSnap] = useState<WirelessHubSnapshot>(() =>
+    runner.getWirelessHub().getSnapshot()
+  );
+
+  const running = Boolean(sim?.running);
+
+  // Static electrical report when stopped; live report when running
+  const staticElectrical = useMemo(() => evaluateCircuit(project), [project]);
+  const electrical = running && sim ? sim.electrical : staticElectrical;
+
+  const showToast = useCallback((text: string, isError = false) => {
+    setToast({ text, isError });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Subscribe to SimulationRunner and VirtualWirelessHub updates
+  useEffect(() => {
+    const unsubSim = runner.onUpdate((nextSnap) => {
+      setSim(nextSnap);
+      setWirelessSnap(runner.getWirelessHub().getSnapshot());
+    });
+    const unsubHub = runner.getWirelessHub().onChange(() => {
+      setWirelessSnap(runner.getWirelessHub().getSnapshot());
+    });
+    return () => {
+      unsubSim();
+      unsubHub();
+      runner.dispose();
+    };
+  }, [runner]);
+
+  // Web Audio buzzer oscillator synchronized with active buzzer frequency
+  const audioRef = useRef<{ ctx: AudioContext; osc: OscillatorNode; gain: GainNode } | null>(null);
+  useEffect(() => {
+    const activeFreq =
+      running && !buzzerMuted
+        ? Object.values(sim?.buzzerFreqHz ?? {}).find((f) => f > 0) ?? 0
+        : 0;
+
+    if (activeFreq > 0) {
+      if (!audioRef.current && typeof AudioContext !== "undefined") {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "square";
+        gain.gain.value = 0.04;
+        osc.connect(gain).connect(ctx.destination);
+        osc.start();
+        audioRef.current = { ctx, osc, gain };
+      }
+      if (audioRef.current) {
+        audioRef.current.osc.frequency.setValueAtTime(activeFreq, audioRef.current.ctx.currentTime);
+        audioRef.current.gain.gain.setValueAtTime(0.04, audioRef.current.ctx.currentTime);
+      }
+    } else if (audioRef.current) {
+      audioRef.current.gain.gain.setValueAtTime(0, audioRef.current.ctx.currentTime);
+    }
+  }, [running, buzzerMuted, sim]);
+
+  // Three.js viewport lifecycle
+  const viewportHostRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<WorkbenchViewport | null>(null);
+
+  const handleMovePart = useCallback((partId: string, x: number, z: number) => {
+    setProject((prev) => ({
+      ...prev,
+      parts: prev.parts.map((p) => (p.id === partId ? { ...p, x, z } : p)),
+    }));
+  }, []);
+
+  const handleCreateWire = useCallback((from: string, to: string, color: string) => {
+    setProject((prev) => {
+      const exists = prev.wires.some(
+        (w) => (w.from === from && w.to === to) || (w.from === to && w.to === from)
+      );
+      if (exists) return prev;
+      return {
+        ...prev,
+        wires: [...prev.wires, { id: `w_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, from, to, color }],
+      };
+    });
+  }, []);
+
+  const handleButtonChange = useCallback(
+    (partId: string, pressed: boolean) => {
+      runner.setButtonPressed(partId, pressed);
+    },
+    [runner]
+  );
+
+  const handlePotChange = useCallback(
+    (partId: string, pos: number) => {
+      setProject((prev) => ({
+        ...prev,
+        parts: prev.parts.map((p) =>
+          p.id === partId ? { ...p, params: { ...p.params, position: pos } } : p
+        ),
+      }));
+      runner.setPotPosition(partId, pos);
+    },
+    [runner]
+  );
+
+  useEffect(() => {
+    const host = viewportHostRef.current;
+    if (!host) return;
+    const vp = new WorkbenchViewport({
+      onSelectPart: (id) => {
+        setSelectedPartId(id);
+        if (id) {
+          setProject((cur) => {
+            const p = cur.parts.find((x) => x.id === id);
+            if (p && isBoardType(p.type)) setActiveBoardId(p.id);
+            return cur;
+          });
+        }
+      },
+      onSelectWire: setSelectedWireId,
+      onMovePart: handleMovePart,
+      onCreateWire: handleCreateWire,
+      onHoverPin: setHoverPin,
+      onButtonChange: handleButtonChange,
+      onPotChange: handlePotChange,
+    });
+    vp.mount(host);
+    viewportRef.current = vp;
+    return () => {
+      vp.dispose();
+      viewportRef.current = null;
+    };
+  }, [handleMovePart, handleCreateWire, handleButtonChange, handlePotChange]);
+
+  // Sync project, selection, mode, and live visuals to Three.js viewport
+  useEffect(() => {
+    viewportRef.current?.setProject(project, electrical);
+  }, [project]);
+
+  useEffect(() => {
+    viewportRef.current?.updateVisuals(sim, electrical);
+  }, [sim, electrical]);
+
+  useEffect(() => {
+    viewportRef.current?.setMode(mode);
+  }, [mode]);
+
+  useEffect(() => {
+    viewportRef.current?.setWireColor(wireColor);
+  }, [wireColor]);
+
+  useEffect(() => {
+    viewportRef.current?.setRunning(running);
+  }, [running]);
+
+  useEffect(() => {
+    viewportRef.current?.setSelectedPart(selectedPartId);
+  }, [selectedPartId]);
+
+  useEffect(() => {
+    viewportRef.current?.setSelectedWire(selectedWireId);
+  }, [selectedWireId]);
+
+  useEffect(() => {
+    const t = setTimeout(() => viewportRef.current?.resize(), 50);
+    return () => clearTimeout(t);
+  }, [drawerCollapsed]);
+
+  // Actions
+  const handleSelectPreset = (id: string) => {
+    if (running) runner.stop();
+    setPresetId(id);
+    const next = id === "empty" ? createEmptyProject() : getPresetById(id);
+    setProject(next);
+    setSim(null);
+    setSelectedPartId(null);
+    setSelectedWireId(null);
+    setFocusedDiagId(null);
+    viewportRef.current?.focusFault(null);
+    const firstBoard = next.parts.find((p) => isBoardType(p.type));
+    setActiveBoardId(firstBoard?.id ?? null);
+    if (id === "wiring-fault-demo") setActiveTab("electrical");
+    else if (id === "esp32-wireless-remote") setActiveTab("wireless");
+  };
+
+  const handleAddPart = (type: PartType) => {
+    const def = getPartDef(type);
+    const slot = findOpenBenchSlot(project.parts);
+    const count = project.parts.filter((p) => p.type === type).length + 1;
+    const id = `${type.replace(/-/g, "")}_${Date.now().toString(36).slice(-4)}`;
+    const newPart: PartInstance = {
+      id,
+      type,
+      label: `${def.shortName} ${count}`,
+      x: slot.x,
+      z: slot.z,
+      rotationY: 0,
+      params: { ...def.defaultParams },
+      sketch: isBoardType(type)
+        ? `void setup() {\n  Serial.begin(115200);\n}\n\nvoid loop() {\n  delay(500);\n}\n`
+        : "",
+    };
+    setProject((prev) => ({ ...prev, parts: [...prev.parts, newPart] }));
+    setSelectedPartId(id);
+    if (isBoardType(type)) setActiveBoardId(id);
+  };
+
+  const handleRotatePart = useCallback((id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      parts: prev.parts.map((p) =>
+        p.id === id ? { ...p, rotationY: (p.rotationY + 90) % 360 } : p
+      ),
+    }));
+  }, []);
+
+  const handleDeletePart = useCallback((id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      parts: prev.parts.filter((p) => p.id !== id),
+      wires: prev.wires.filter((w) => !w.from.startsWith(`${id}:`) && !w.to.startsWith(`${id}:`)),
+    }));
+    setSelectedPartId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleDeleteWire = useCallback((id: string) => {
+    setProject((prev) => ({ ...prev, wires: prev.wires.filter((w) => w.id !== id) }));
+    setSelectedWireId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleToggleRun = useCallback(() => {
+    if (running) {
+      runner.stop();
+      setSim(runner.getSnapshot());
+    } else {
+      const res = runner.start(project);
+      setSim(runner.getSnapshot());
+      if (!res.ok) {
+        setActiveTab("code");
+        setDrawerCollapsed(false);
+        showToast("Sketch error detected. Check the Code tab.", true);
+      }
+    }
+  }, [running, runner, project, showToast]);
+
+  const handleSaveJson = () => {
+    const json = serializeProject(project);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "bench3d"}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Saved circuit JSON.");
+  };
+
+  const handleLoadJson = (raw: string) => {
+    const parsed = parseProject(raw);
+    if (!parsed.ok) {
+      showToast(parsed.error, true);
+      return;
+    }
+    if (running) runner.stop();
+    setProject(parsed.project);
+    setSim(null);
+    setSelectedPartId(null);
+    setSelectedWireId(null);
+    setFocusedDiagId(null);
+    const firstBoard = parsed.project.parts.find((p) => isBoardType(p.type));
+    setActiveBoardId(firstBoard?.id ?? null);
+    showToast(`Loaded "${parsed.project.name}".`);
+  };
+
+  const handleFocusDiagnostic = (diag: ElectricalDiagnostic | null) => {
+    setFocusedDiagId(diag?.id ?? null);
+    viewportRef.current?.focusFault(diag);
+  };
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.key === "Escape") {
+        viewportRef.current?.cancelWire();
+        setSelectedPartId(null);
+        setSelectedWireId(null);
+        handleFocusDiagnostic(null);
+      } else if ((e.key === "r" || e.key === "R") && selectedPartId && !running) {
+        handleRotatePart(selectedPartId);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && !running) {
+        if (selectedPartId) handleDeletePart(selectedPartId);
+        else if (selectedWireId) handleDeleteWire(selectedWireId);
+      } else if ((e.key === "w" || e.key === "W") && !running) {
+        setMode((m) => (m === "wire" ? "select" : "wire"));
+      } else if (e.code === "Space") {
+        e.preventDefault();
+        handleToggleRun();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedPartId, selectedWireId, running, handleRotatePart, handleDeletePart, handleDeleteWire, handleToggleRun]);
+
+  const selectedPart = project.parts.find((p) => p.id === selectedPartId) ?? null;
+  const selectedWire = project.wires.find((w) => w.id === selectedWireId) ?? null;
+
+  return (
+    <div className="workbench-shell">
+      <TopBar
+        presetId={presetId}
+        onSelectPreset={handleSelectPreset}
+        mode={mode}
+        onChangeMode={setMode}
+        wireColor={wireColor}
+        onChangeWireColor={setWireColor}
+        electrical={electrical}
+        onOpenElectrical={() => {
+          setDrawerCollapsed(false);
+          setActiveTab("electrical");
+        }}
+        running={running}
+        onToggleRun={handleToggleRun}
+        onSaveJson={handleSaveJson}
+        onLoadJson={handleLoadJson}
+      />
+
+      <div className="workbench-body">
+        <CatalogRail disabled={running} onAddPart={handleAddPart} />
+
+        <main className="viewport-stage">
+          <div ref={viewportHostRef} className="viewport-canvas-host" />
+
+          {running && (
+            <div className="sim-lock-banner">
+              <span className="status-dot ok" />
+              <span>Simulation running · Click buttons or drag potentiometers in 3D · Stop to edit</span>
+            </div>
+          )}
+
+          {hoverPin && (
+            <div
+              className="pin-tooltip"
+              style={{ left: hoverPin.screenX + 14, top: hoverPin.screenY - 12 }}
+            >
+              <strong>{hoverPin.partLabel}</strong>
+              <span>{hoverPin.pinLabel}</span>
+              <span className="pin-tooltip-muted">{hoverPin.role}</span>
+              {hoverPin.maxVoltage !== undefined && (
+                <span className="pin-tooltip-muted">max {hoverPin.maxVoltage}V</span>
+              )}
+              <span style={{ color: "var(--primary-hover)" }}>
+                {hoverPin.liveVoltage !== null ? `${hoverPin.liveVoltage.toFixed(2)}V` : "Float"}
+              </span>
+            </div>
+          )}
+
+          <SelectionBar
+            running={running}
+            selectedPart={selectedPart}
+            selectedWire={selectedWire}
+            electrical={electrical}
+            onRotatePart={handleRotatePart}
+            onDeletePart={handleDeletePart}
+            onUpdatePartParam={(id, key, value) => {
+              setProject((prev) => ({
+                ...prev,
+                parts: prev.parts.map((p) =>
+                  p.id === id ? { ...p, params: { ...p.params, [key]: value } } : p
+                ),
+              }));
+            }}
+            onUpdateWireColor={(id, color) => {
+              setProject((prev) => ({
+                ...prev,
+                wires: prev.wires.map((w) => (w.id === id ? { ...w, color } : w)),
+              }));
+            }}
+            onDeleteWire={handleDeleteWire}
+          />
+        </main>
+
+        <aside className={`inspector-drawer ${drawerCollapsed ? "collapsed" : ""}`}>
+          {drawerCollapsed ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ margin: 6, padding: 0, width: 26 }}
+              title="Expand inspector"
+              onClick={() => setDrawerCollapsed(false)}
+            >
+              ‹
+            </button>
+          ) : (
+            <>
+              <div className="inspector-tabs">
+                {(["code", "electrical", "monitor", "wireless"] as InspectorTab[]).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`tab-btn ${activeTab === tab ? "active" : ""}`}
+                    onClick={() => setActiveTab(tab)}
+                  >
+                    {tab === "code"
+                      ? "Code"
+                      : tab === "electrical"
+                      ? "Electrical"
+                      : tab === "monitor"
+                      ? "Monitor"
+                      : "Wireless"}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ width: 24, padding: 0 }}
+                  title="Collapse inspector"
+                  onClick={() => setDrawerCollapsed(true)}
+                >
+                  ›
+                </button>
+              </div>
+
+              <div className="inspector-body">
+                {activeTab === "code" && (
+                  <CodeTab
+                    parts={project.parts}
+                    activeBoardId={activeBoardId}
+                    onSelectBoard={setActiveBoardId}
+                    onUpdateSketch={(boardId, sketch) => {
+                      setProject((prev) => ({
+                        ...prev,
+                        parts: prev.parts.map((p) => (p.id === boardId ? { ...p, sketch } : p)),
+                      }));
+                    }}
+                    boardStatus={sim?.boardStatus ?? {}}
+                    running={running}
+                  />
+                )}
+
+                {activeTab === "electrical" && (
+                  <ElectricalTab
+                    electrical={electrical}
+                    focusedDiagId={focusedDiagId}
+                    onFocusDiagnostic={handleFocusDiagnostic}
+                  />
+                )}
+
+                {activeTab === "monitor" && (
+                  <MonitorTab
+                    parts={project.parts}
+                    sim={sim}
+                    running={running}
+                    buzzerMuted={buzzerMuted}
+                    onToggleBuzzerMute={() => setBuzzerMuted((m) => !m)}
+                    onClearSerial={() => runner.clearSerial()}
+                    onButtonChange={handleButtonChange}
+                    onPotChange={handlePotChange}
+                    onSensorChange={(partId, key, val) => {
+                      setProject((prev) => ({
+                        ...prev,
+                        parts: prev.parts.map((p) =>
+                          p.id === partId ? { ...p, params: { ...p.params, [key]: val } } : p
+                        ),
+                      }));
+                      runner.setSensorValues(partId, { [key]: val });
+                    }}
+                  />
+                )}
+
+                {activeTab === "wireless" && (
+                  <WirelessTab
+                    parts={project.parts}
+                    hub={runner.getWirelessHub()}
+                    snapshot={wirelessSnap}
+                    running={running}
+                  />
+                )}
+              </div>
+            </>
+          )}
+        </aside>
+      </div>
+
+      {toast && (
+        <div className={`toast-banner ${toast.isError ? "error" : ""}`}>{toast.text}</div>
+      )}
+    </div>
+  );
+};
