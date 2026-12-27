@@ -1,4 +1,6 @@
-import type { CircuitProject } from "../types/circuit";
+import type { CircuitProject, PartInstance } from "../types/circuit";
+
+type Params = PartInstance["params"];
 
 export interface PresetDefinition {
   id: string;
@@ -252,7 +254,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -5.08,
           z: 0,
           rotationY: 0,
-          params: { usbPowered: true },
+          params: { usbPowered: true } as Params,
           sketch: UNO_SERVO_LED_SKETCH,
         },
         {
@@ -262,7 +264,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 4.572,
           z: 0,
           rotationY: 0,
-          params: {},
+          params: {} as Params,
           sketch: "",
         },
         {
@@ -272,7 +274,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 2.286,
           z: -4.572,
           rotationY: 0,
-          params: { ohms: 220 },
+          params: { ohms: 220 } as Params,
           sketch: "",
         },
         {
@@ -282,7 +284,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 5.08,
           z: -4.572,
           rotationY: 0,
-          params: { color: "red" },
+          params: { color: "red" } as Params,
           sketch: "",
         },
         {
@@ -292,7 +294,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 7.62,
           z: -4.572,
           rotationY: 0,
-          params: {},
+          params: {} as Params,
           sketch: "",
         },
         {
@@ -302,7 +304,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -4.572,
           z: 4.826,
           rotationY: 0,
-          params: { ohms: 10000, position: 0.5 },
+          params: { ohms: 10000, position: 0.5 } as Params,
           sketch: "",
         },
         {
@@ -312,7 +314,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 4.572,
           z: 4.826,
           rotationY: 0,
-          params: { angle: 90 },
+          params: { angle: 90 } as Params,
           sketch: "",
         },
       ],
@@ -355,7 +357,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -4.572,
           z: 0,
           rotationY: 0,
-          params: { usbPowered: true },
+          params: { usbPowered: true } as Params,
           sketch: ESP32_SENSOR_MONITOR_SKETCH,
         },
         {
@@ -365,7 +367,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -4.572,
           z: -4.572,
           rotationY: 0,
-          params: { tempC: 24.5, humidity: 54 },
+          params: { tempC: 24.5, humidity: 54 } as Params,
           sketch: "",
         },
         {
@@ -375,7 +377,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 2.54,
           z: -4.572,
           rotationY: 0,
-          params: { distanceCm: 32 },
+          params: { distanceCm: 32 } as Params,
           sketch: "",
         },
         {
@@ -385,7 +387,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 1.524,
           z: -1.524,
           rotationY: 0,
-          params: { ohms: 1000 },
+          params: { ohms: 1000 } as Params,
           sketch: "",
         },
         {
@@ -395,7 +397,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 4.318,
           z: -1.524,
           rotationY: 0,
-          params: { ohms: 2000 },
+          params: { ohms: 2000 } as Params,
           sketch: "",
         },
         {
@@ -405,7 +407,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 2.54,
           z: 3.048,
           rotationY: 0,
-          params: {},
+          params: {} as Params,
           sketch: "",
         },
         {
@@ -415,7 +417,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -3.556,
           z: 3.81,
           rotationY: 0,
-          params: {},
+          params: {} as Params,
           sketch: "",
         },
       ],
@@ -458,7 +460,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -3.81,
           z: 0,
           rotationY: 0,
-          params: { usbPowered: true },
+          params: { usbPowered: true } as Params,
           sketch: ESP32_WIRELESS_REMOTE_SKETCH,
         },
         {
@@ -468,7 +470,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 2.032,
           z: -2.54,
           rotationY: 0,
-          params: { ohms: 220 },
+          params: { ohms: 220 } as Params,
           sketch: "",
         },
         {
@@ -478,7 +480,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 4.572,
           z: -2.54,
           rotationY: 0,
-          params: { color: "green" },
+          params: { color: "green" } as Params,
           sketch: "",
         },
         {
@@ -488,7 +490,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 3.556,
           z: 0.762,
           rotationY: 0,
-          params: { angle: 90 },
+          params: { angle: 90 } as Params,
           sketch: "",
         },
         {
@@ -498,7 +500,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -2.032,
           z: 4.064,
           rotationY: 0,
-          params: {},
+          params: {} as Params,
           sketch: "",
         },
       ],
@@ -534,7 +536,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -5.08,
           z: -1.524,
           rotationY: 0,
-          params: { usbPowered: true },
+          params: { usbPowered: true } as Params,
           sketch: "void setup() { Serial.begin(115200); Serial.println(\"Fault demo running\"); }\nvoid loop() { delay(500); }",
         },
         {
@@ -544,7 +546,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 4.064,
           z: -1.524,
           rotationY: 0,
-          params: { usbPowered: true },
+          params: { usbPowered: true } as Params,
           sketch: "",
         },
         {
@@ -554,7 +556,7 @@ export const PRESETS: PresetDefinition[] = [
           x: -4.572,
           z: 3.556,
           rotationY: 0,
-          params: { color: "red" },
+          params: { color: "red" } as Params,
           sketch: "",
         },
         {
@@ -564,7 +566,7 @@ export const PRESETS: PresetDefinition[] = [
           x: 3.556,
           z: 3.556,
           rotationY: 0,
-          params: { voltage: 5, maxCurrentMa: 1000 },
+          params: { voltage: 5, maxCurrentMa: 1000 } as Params,
           sketch: "",
         },
       ],

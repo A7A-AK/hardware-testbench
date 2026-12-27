@@ -9,6 +9,7 @@ describe("catalog and serialization", () => {
     expect(uno.pins.some((p) => p.id === "D9" && p.capabilities.includes("pwm"))).toBe(true);
     expect(uno.pins.some((p) => p.id === "A4" && p.capabilities.includes("i2c-sda"))).toBe(true);
     const esp = getPartDef("esp32-devkit");
+    expect(esp.logicVoltage).toBe(3.3);
     expect(getPinDef("esp32-devkit", "GPIO13")?.maxVoltage).toBeCloseTo(3.6, 2);
     expect(getPinDef("esp32-devkit", "GPIO34")?.capabilities).toContain("input-only");
   });
