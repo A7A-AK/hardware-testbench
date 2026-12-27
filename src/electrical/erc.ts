@@ -356,32 +356,49 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
     }
   }
 
-  // 6b. Cross-board signal wiring without common GND
+  // 6b. Cross-supply / cross-board wiring without common GND (boards AND DC supplies, direct OR passive-bridged)
   const boards = project.parts.filter((p) => isBoardType(p.type));
-  for (let i = 0; i < boards.length; i++) {
-    for (let j = i + 1; j < boards.length; j++) {
-      const b1 = boards[i]!;
-      const b2 = boards[j]!;
-      const g1 = graph.pinToNet.get(pinKey(b1.id, "GND1"));
-      const g2 = graph.pinToNet.get(pinKey(b2.id, "GND1"));
-      if (g1 === g2) continue;
-      // Check if any non-ground net touches both boards
+  const powerSources = project.parts.filter((p) => isBoardType(p.type) || p.type === "dc-supply");
+  const getSourceGndNet = (p: PartInstance): string | undefined =>
+    graph.pinToNet.get(pinKey(p.id, p.type === "dc-supply" ? "GND" : "GND1"));
+
+  const bridgedPairs = new Set<string>();
+  for (const br of sol.crossDomainBridges) {
+    bridgedPairs.add(`${br.gndA}|${br.gndB}`);
+    bridgedPairs.add(`${br.gndB}|${br.gndA}`);
+  }
+
+  for (let i = 0; i < powerSources.length; i++) {
+    for (let j = i + 1; j < powerSources.length; j++) {
+      const s1 = powerSources[i]!;
+      const s2 = powerSources[j]!;
+      const g1 = getSourceGndNet(s1);
+      const g2 = getSourceGndNet(s2);
+      if (!g1 || !g2 || g1 === g2) continue;
+
+      let sharedNetId: string | null = null;
+      let sharedPins: string[] = [];
       for (const [netId, pins] of graph.netToPins.entries()) {
-        const p1 = pins.find((pk) => parsePinKey(pk).partId === b1.id);
-        const p2 = pins.find((pk) => parsePinKey(pk).partId === b2.id);
+        const p1 = pins.find((pk) => parsePinKey(pk).partId === s1.id);
+        const p2 = pins.find((pk) => parsePinKey(pk).partId === s2.id);
         if (p1 && p2) {
-          pushDiag(
-            "warning",
-            "MISSING_GROUND",
-            `No shared GND between ${b1.label} and ${b2.label}`,
-            `${b1.label} and ${b2.label} share a signal or power wire without a common GND reference.`,
-            `Connect a wire between ${b1.label} GND and ${b2.label} GND.`,
-            [b1.id, b2.id],
-            [p1, p2],
-            getNetWires(netId, graph.netWires)
-          );
+          sharedNetId = netId;
+          sharedPins = [p1, p2];
           break;
         }
+      }
+
+      if (sharedNetId || bridgedPairs.has(`${g1}|${g2}`)) {
+        pushDiag(
+          "warning",
+          "MISSING_GROUND",
+          `No shared GND between ${s1.label} and ${s2.label}`,
+          `${s1.label} and ${s2.label} are electrically linked without a common GND reference wire.`,
+          `Connect a wire between ${s1.label} GND and ${s2.label} GND.`,
+          [s1.id, s2.id],
+          sharedPins,
+          sharedNetId ? getNetWires(sharedNetId, graph.netWires) : undefined
+        );
       }
     }
   }
@@ -431,22 +448,45 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
       );
     }
 
-    // Check VIN under-voltage when USB power is off
+    // Check VIN under-voltage or missing common ground when USB power is off
     if (board.params.usbPowered === false && !pInfo.powered) {
       const vinKey = pinKey(board.id, "VIN");
       const vinNet = graph.pinToNet.get(vinKey)!;
       const vinV = sol.netVoltages.get(vinNet);
+      const vinDom = sol.netGroundDomain.get(vinNet);
+      const gndDom = sol.netGroundDomain.get(pInfo.gndNet);
       if (vinV !== null && vinV !== undefined && vinV > 0.5) {
-        const minVin = board.type === "arduino-uno" ? 7.0 : 4.5;
-        pushDiag(
-          "warning",
-          "UNDER_VOLTAGE",
-          `${board.label} VIN voltage too low`,
-          `${board.label} has USB power off and VIN is ${vinV.toFixed(2)}V (needs at least ${minVin}V).`,
-          `Enable USB power on ${board.label} or supply ${minVin}V+ to VIN with common GND.`,
-          [board.id],
-          [vinKey]
-        );
+        if (!vinDom || vinDom !== gndDom) {
+          // Isolated supply wired to VIN without common GND (already covered by rule 6b if paired with a source,
+          // emit here if no rule 6b diagnostic already flagged this board)
+          const alreadyFlagged = diagnostics.some(
+            (d) => d.code === "MISSING_GROUND" && d.partIds.includes(board.id)
+          );
+          if (!alreadyFlagged) {
+            pushDiag(
+              "warning",
+              "MISSING_GROUND",
+              `${board.label} VIN missing common ground`,
+              `${board.label} VIN is wired to a ${vinV.toFixed(2)}V source, but ${board.label} GND is not connected to that source's GND.`,
+              `Connect ${board.label} GND to the power supply GND.`,
+              [board.id],
+              [vinKey]
+            );
+          }
+        } else {
+          const minVin = board.type === "arduino-uno" ? 7.0 : 4.5;
+          if (vinV < minVin - 0.05) {
+            pushDiag(
+              "warning",
+              "UNDER_VOLTAGE",
+              `${board.label} VIN voltage too low`,
+              `${board.label} has USB power off and VIN is ${vinV.toFixed(2)}V (needs at least ${minVin}V).`,
+              `Enable USB power on ${board.label} or supply ${minVin}V+ to VIN with common GND.`,
+              [board.id],
+              [vinKey]
+            );
+          }
+        }
       }
     }
 

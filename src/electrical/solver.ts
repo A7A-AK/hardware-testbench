@@ -45,6 +45,13 @@ export interface BoardPowerInfo {
   gndNet: string;
 }
 
+export interface CrossDomainBridge {
+  gndA: string;
+  gndB: string;
+  partIds: string[];
+  pinKeys: string[];
+}
+
 export interface DCSolution {
   graph: NetlistGraph;
   netVoltages: Map<string, number | null>;
@@ -56,6 +63,7 @@ export interface DCSolution {
   boardPowerInfo: Map<string, BoardPowerInfo>;
   shortedNets: Set<string>;
   conflicts: ShortConflict[];
+  crossDomainBridges: CrossDomainBridge[];
 }
 
 interface ResistorBranch {
@@ -211,7 +219,13 @@ function collectSources(
           const pNet = graph.pinToNet.get(pinKey(part.id, pinId));
           if (!pNet) continue;
           if (st.mode === "OUTPUT") {
-            const duty = st.pwmDuty !== undefined ? Math.max(0, Math.min(1, st.pwmDuty)) : st.digitalValue;
+            // Square-wave tone() reaches peak logicVoltage for buzzer voltage thresholds
+            const duty =
+              st.toneFreqHz && st.toneFreqHz > 0
+                ? 1
+                : st.pwmDuty !== undefined
+                ? Math.max(0, Math.min(1, st.pwmDuty))
+                : st.digitalValue;
             const outV = duty * pInfo.logicVoltage;
             sources.push({
               id: `${part.id}:${pinId}`,
@@ -294,6 +308,7 @@ function solvePass(
   ledCurrentsMa: Map<string, number>;
   shortedNets: Set<string>;
   conflicts: ShortConflict[];
+  crossDomainBridges: CrossDomainBridge[];
 } {
   const shortedNets = new Set<string>();
   const conflicts: ShortConflict[] = [];
@@ -416,6 +431,7 @@ function solvePass(
   const netGroundDomain = new Map<string, string | null>();
   const sourceCurrentsMa = new Map<string, number>();
   const ledCurrentsMa = new Map<string, number>();
+  const crossDomainBridges: CrossDomainBridge[] = [];
 
   for (const netId of graph.netToPins.keys()) {
     netVoltages.set(netId, null);
@@ -448,8 +464,42 @@ function solvePass(
     }
 
     const refGnd = compGnds[0]!;
-    for (const n of compNets) {
-      netGroundDomain.set(n, refGnd);
+    if (compGnds.length === 1) {
+      for (const n of compNets) {
+        netGroundDomain.set(n, refGnd);
+      }
+    } else {
+      // Multiple physically separate ground nets bridged by a signal or passive element:
+      // preserve each ground net's distinct domain identity and report the missing common ground.
+      for (let gi = 1; gi < compGnds.length; gi++) {
+        crossDomainBridges.push({
+          gndA: compGnds[0]!,
+          gndB: compGnds[gi]!,
+          partIds: [],
+          pinKeys: [],
+        });
+      }
+      // Assign each net to its nearest ground domain via multi-source BFS (voltage sources first)
+      const domQueue: Array<{ net: string; dom: string }> = [];
+      for (const g of compGnds) {
+        netGroundDomain.set(g, g);
+        domQueue.push({ net: g, dom: g });
+      }
+      for (const s of sources) {
+        if (compSet.has(s.posNet) && activeGndNets.has(s.gndNet) && !netGroundDomain.get(s.posNet)) {
+          netGroundDomain.set(s.posNet, s.gndNet);
+          domQueue.push({ net: s.posNet, dom: s.gndNet });
+        }
+      }
+      while (domQueue.length > 0) {
+        const cur = domQueue.shift()!;
+        for (const nxt of adj.get(cur.net) ?? []) {
+          if (!netGroundDomain.get(nxt)) {
+            netGroundDomain.set(nxt, cur.dom);
+            domQueue.push({ net: nxt, dom: cur.dom });
+          }
+        }
+      }
     }
 
     // Filter elements inside this component
@@ -602,7 +652,7 @@ function solvePass(
     }
   }
 
-  return { netVoltages, netGroundDomain, sourceCurrentsMa, ledCurrentsMa, shortedNets, conflicts };
+  return { netVoltages, netGroundDomain, sourceCurrentsMa, ledCurrentsMa, shortedNets, conflicts, crossDomainBridges };
 }
 
 export function solveCircuitDC(project: CircuitProject, options: SolveOptions = {}): DCSolution {
@@ -698,5 +748,6 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
     boardPowerInfo,
     shortedNets: finalPass.shortedNets,
     conflicts: finalPass.conflicts,
+    crossDomainBridges: finalPass.crossDomainBridges,
   };
 }

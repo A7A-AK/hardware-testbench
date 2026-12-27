@@ -67,6 +67,11 @@ export class SimulationRunner {
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
+    this.ensureHubSubscription();
+  }
+
+  private ensureHubSubscription(): void {
+    if (this.hubUnsub) return;
     this.hubUnsub = this.wirelessHub.onChange(() => {
       if (this.running) {
         this.recomputeElectrical();
@@ -173,6 +178,7 @@ export class SimulationRunner {
 
   start(project: CircuitProject): StartResult {
     this.stop();
+    this.ensureHubSubscription();
     this.project = structuredClone(project);
     this.wirelessHub.reset();
     this.boardPinStates = {};
@@ -294,6 +300,7 @@ export class SimulationRunner {
   dispose(): void {
     this.stop();
     this.hubUnsub?.();
+    this.hubUnsub = null;
     this.listeners.clear();
   }
 
@@ -889,6 +896,18 @@ export class SimulationRunner {
       println: (val: unknown = "") => appendSerial(String(val), true),
     };
 
+    const unoNoRadio = (api: string): never => {
+      throw new Error(`Arduino Uno has no onboard Wi-Fi or Bluetooth radio (${api} requires ESP32 DevKit V1).`);
+    };
+
+    const isUno = board.type === "arduino-uno";
+    const guardedWiFi = isUno
+      ? new Proxy({}, { get: (_t, prop) => () => unoNoRadio(`WiFi.${String(prop)}`) })
+      : WiFi;
+    const guardedBLE = isUno
+      ? new Proxy({}, { get: (_t, prop) => () => unoNoRadio(`BLEDevice.${String(prop)}`) })
+      : BLEDevice;
+
     return {
       HIGH: 1,
       LOW: 0,
@@ -938,14 +957,14 @@ export class SimulationRunner {
         b === undefined ? Math.floor(Math.random() * a) : Math.floor(Math.random() * (b - a)) + a,
       Serial,
       Wire: { begin: () => {} },
-      WiFi,
-      BLEDevice,
+      WiFi: guardedWiFi,
+      BLEDevice: guardedBLE,
       createServo,
       createDHT,
       createSSD1306,
-      createWebServer,
-      createHTTPClient,
-      createBluetoothSerial,
+      createWebServer: isUno ? () => unoNoRadio("WebServer") : createWebServer,
+      createHTTPClient: isUno ? () => unoNoRadio("HTTPClient") : createHTTPClient,
+      createBluetoothSerial: isUno ? () => unoNoRadio("BluetoothSerial") : createBluetoothSerial,
     };
   }
 

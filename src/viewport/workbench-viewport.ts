@@ -40,6 +40,37 @@ export interface ViewportCallbacks {
   onPotChange: (partId: string, position: number) => void;
 }
 
+function disposeObject3D(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
+      mesh.geometry.dispose();
+    }
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      for (const m of mat) {
+        disposeMaterial(m);
+      }
+    } else if (mat) {
+      disposeMaterial(mat);
+    }
+  });
+}
+
+function disposeMaterial(mat: THREE.Material): void {
+  const std = mat as THREE.MeshStandardMaterial;
+  if (std.map && typeof std.map.dispose === "function") {
+    std.map.dispose();
+  }
+  mat.dispose();
+}
+
+function getPartVisualSignature(part: PartInstance): string {
+  if (part.type === "resistor") return `resistor:${part.params.ohms ?? 220}`;
+  if (part.type === "led") return `led:${part.params.color ?? "red"}`;
+  return part.type;
+}
+
 export class WorkbenchViewport {
   private container: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
@@ -51,8 +82,12 @@ export class WorkbenchViewport {
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
   private partHandles = new Map<string, PartMeshHandle>();
+  private partVisualKeys = new Map<string, string>();
   private wireMeshes = new Map<string, THREE.Mesh>();
+  private lastWireSignature = "";
+  private lastFaultMarkerKey = "";
   private previewWireMesh: THREE.Mesh | null = null;
+  private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.72 });
   private hoverHalo: THREE.Mesh;
   private faultPinMarkers = new THREE.Group();
 
@@ -158,6 +193,23 @@ export class WorkbenchViewport {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener("pointerup", this.handlePointerUp);
     window.removeEventListener("resize", this.resize);
+    this.cancelWire();
+    this.previewWireMat.dispose();
+    for (const h of this.partHandles.values()) {
+      this.scene.remove(h.group);
+      disposeObject3D(h.group);
+    }
+    this.partHandles.clear();
+    this.partVisualKeys.clear();
+    for (const m of this.wireMeshes.values()) {
+      this.scene.remove(m);
+      disposeObject3D(m);
+    }
+    this.wireMeshes.clear();
+    for (const child of [...this.faultPinMarkers.children]) {
+      this.faultPinMarkers.remove(child);
+      disposeObject3D(child);
+    }
     if (this.renderer) {
       const dom = this.renderer.domElement;
       dom.removeEventListener("pointermove", this.handlePointerMove);
@@ -219,21 +271,52 @@ export class WorkbenchViewport {
     this.project = project;
     this.electrical = electrical;
 
-    // Rebuild part meshes (simple and reliable when parts/params change)
-    for (const h of this.partHandles.values()) {
-      this.scene.remove(h.group);
-    }
-    this.partHandles.clear();
+    const nextIds = new Set(project.parts.map((p) => p.id));
 
+    // Remove deleted parts and dispose their GPU resources
+    for (const [id, handle] of this.partHandles.entries()) {
+      if (!nextIds.has(id)) {
+        this.scene.remove(handle.group);
+        disposeObject3D(handle.group);
+        this.partHandles.delete(id);
+        this.partVisualKeys.delete(id);
+      }
+    }
+
+    // Incrementally add, rebuild (only on geometry-affecting param change), or move/rotate parts
+    const t = this.clock.getElapsedTime();
     for (const part of project.parts) {
-      const handle = buildPartMesh(part);
-      handle.selectionRing.visible = part.id === this.selectedPartId;
-      this.scene.add(handle.group);
-      this.partHandles.set(part.id, handle);
-      updatePartVisual(handle, part, this.sim, electrical, 0);
+      const visKey = getPartVisualSignature(part);
+      const existing = this.partHandles.get(part.id);
+      if (!existing || this.partVisualKeys.get(part.id) !== visKey) {
+        if (existing) {
+          this.scene.remove(existing.group);
+          disposeObject3D(existing.group);
+        }
+        const handle = buildPartMesh(part);
+        handle.selectionRing.visible = part.id === this.selectedPartId;
+        this.scene.add(handle.group);
+        this.partHandles.set(part.id, handle);
+        this.partVisualKeys.set(part.id, visKey);
+        updatePartVisual(handle, part, this.sim, electrical, t);
+      } else {
+        existing.group.position.set(part.x, 0, part.z);
+        existing.group.rotation.y = (part.rotationY * Math.PI) / 180;
+        existing.selectionRing.visible = part.id === this.selectedPartId;
+        updatePartVisual(existing, part, this.sim, electrical, t);
+      }
     }
 
-    this.rebuildWires();
+    // Only rebuild wire meshes when wire definitions or part transforms changed
+    const wireSig =
+      project.parts.map((p) => `${p.id}@${p.x},${p.z},${p.rotationY}`).join("|") +
+      "::" +
+      project.wires.map((w) => `${w.id}:${w.from}>${w.to}:${w.color}`).join("|");
+    if (wireSig !== this.lastWireSignature) {
+      this.lastWireSignature = wireSig;
+      this.rebuildWires();
+    }
+
     this.applyFaultHighlights();
   }
 
@@ -287,7 +370,7 @@ export class WorkbenchViewport {
   private rebuildWires(): void {
     for (const m of this.wireMeshes.values()) {
       this.scene.remove(m);
-      m.geometry.dispose();
+      disposeObject3D(m);
     }
     this.wireMeshes.clear();
     if (!this.project) return;
@@ -358,22 +441,31 @@ export class WorkbenchViewport {
       }
     }
 
-    // Pin markers for currently focused fault
-    this.faultPinMarkers.clear();
-    if (this.focusedFault && this.project) {
-      const color = this.focusedFault.severity === "error" ? 0xe5484d : 0xf5a623;
-      for (const pk of this.focusedFault.pinKeys) {
-        const { partId, pinId } = parsePinKey(pk);
-        const p = this.project.parts.find((x) => x.id === partId);
-        if (!p) continue;
-        const pos = getPinWorldPos(p, pinId);
-        const ring = new THREE.Mesh(
-          new THREE.RingGeometry(0.14, 0.24, 20),
-          new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide })
-        );
-        ring.rotation.x = -Math.PI / 2;
-        ring.position.set(pos.x, pos.y + 0.08, pos.z);
-        this.faultPinMarkers.add(ring);
+    // Pin markers for currently focused fault (rebuilt only when fault or part transforms change)
+    const faultMarkerKey = this.focusedFault
+      ? `${this.focusedFault.id}:${this.focusedFault.severity}:${this.focusedFault.pinKeys.join(",")}:${this.lastWireSignature}`
+      : "";
+    if (faultMarkerKey !== this.lastFaultMarkerKey) {
+      this.lastFaultMarkerKey = faultMarkerKey;
+      for (const child of [...this.faultPinMarkers.children]) {
+        this.faultPinMarkers.remove(child);
+        disposeObject3D(child);
+      }
+      if (this.focusedFault && this.project) {
+        const color = this.focusedFault.severity === "error" ? 0xe5484d : 0xf5a623;
+        for (const pk of this.focusedFault.pinKeys) {
+          const { partId, pinId } = parsePinKey(pk);
+          const p = this.project.parts.find((x) => x.id === partId);
+          if (!p) continue;
+          const pos = getPinWorldPos(p, pinId);
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.14, 0.24, 20),
+            new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide })
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.set(pos.x, pos.y + 0.08, pos.z);
+          this.faultPinMarkers.add(ring);
+        }
       }
     }
 
@@ -503,14 +595,15 @@ export class WorkbenchViewport {
         const startPos = getPinWorldPos(startPart, pinId);
         const endPos = pinHit?.worldPos ?? this.getGroundPoint();
         if (endPos) {
-          if (this.previewWireMesh) {
-            this.scene.remove(this.previewWireMesh);
-            this.previewWireMesh.geometry.dispose();
-          }
           const geo = this.buildArchedWireGeometry(startPos, endPos);
-          const mat = new THREE.MeshBasicMaterial({ color: this.wireColor, transparent: true, opacity: 0.72 });
-          this.previewWireMesh = new THREE.Mesh(geo, mat);
-          this.scene.add(this.previewWireMesh);
+          this.previewWireMat.color.set(this.wireColor);
+          if (this.previewWireMesh) {
+            this.previewWireMesh.geometry.dispose();
+            this.previewWireMesh.geometry = geo;
+          } else {
+            this.previewWireMesh = new THREE.Mesh(geo, this.previewWireMat);
+            this.scene.add(this.previewWireMesh);
+          }
         }
       }
     }

@@ -20,6 +20,7 @@ export const CodeTab: React.FC<CodeTabProps> = ({
   running,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
   const boards = useMemo(() => parts.filter((p) => isBoardType(p.type)), [parts]);
   const board = boards.find((b) => b.id === activeBoardId) ?? boards[0] ?? null;
 
@@ -93,7 +94,7 @@ export const CodeTab: React.FC<CodeTabProps> = ({
       )}
 
       <div className="code-editor-wrap">
-        <div className="code-gutter" aria-hidden="true">
+        <div ref={gutterRef} className="code-gutter" aria-hidden="true">
           {lines.map((_, i) => (
             <div key={i}>{i + 1}</div>
           ))}
@@ -103,6 +104,11 @@ export const CodeTab: React.FC<CodeTabProps> = ({
           spellCheck={false}
           readOnly={running}
           value={board.sketch}
+          onScroll={(e) => {
+            if (gutterRef.current) {
+              gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+          }}
           onChange={(e) => onUpdateSketch(board.id, e.target.value)}
         />
       </div>

@@ -558,7 +558,9 @@ export class VirtualWirelessHub {
     if (fromExternal) {
       const cbs = b.bleWriteCallbacks.get(charUuid) ?? [];
       for (const cb of cbs) {
-        void cb(value);
+        Promise.resolve(cb(value)).catch(() => {
+          // Swallow callback errors so external BLE writes never trigger unhandled rejections
+        });
       }
     }
     this.emit();

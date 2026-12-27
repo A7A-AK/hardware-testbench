@@ -135,4 +135,51 @@ describe("DC nodal solver and ERC", () => {
     expect(conflictReport.diagnostics.some((d) => d.code === "PIN_CONFLICT")).toBe(true);
     expect(conflictReport.boardPower["e1"]?.radioCurrentMa).toBe(115);
   });
+
+  test("preserves isolated ground domains across passive bridges and ungrounded VIN/DC-to-board wires", () => {
+    // 1. Passive bridge between isolated supplies: psu:VCC -> R1 -> LED -> uno:GND1 without psu:GND <-> uno:GND1
+    const passiveBridge: CircuitProject = {
+      version: 1,
+      name: "PassiveBridge",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "PSU", x: 0, z: 0, rotationY: 0, params: { voltage: 5, maxCurrentMa: 1000 }, sketch: "" },
+        { id: "r1", type: "resistor", label: "R1", x: 2, z: 0, rotationY: 0, params: { ohms: 220 }, sketch: "" },
+        { id: "l1", type: "led", label: "LED", x: 4, z: 0, rotationY: 0, params: { color: "red" }, sketch: "" },
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 6, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "r1:A", color: "#ef4444" },
+        { id: "w2", from: "r1:B", to: "l1:ANODE", color: "#eab308" },
+        { id: "w3", from: "l1:CATHODE", to: "u1:GND1", color: "#262930" },
+      ],
+    };
+    const bridgeReport = evaluateCircuit(passiveBridge);
+    expect(bridgeReport.diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
+
+    // 2. Isolated 9V PSU wired to uno:VIN with usbPowered=false and no common GND -> MISSING_GROUND, not UNDER_VOLTAGE
+    const ungroundedVin: CircuitProject = {
+      version: 1,
+      name: "UngroundedVin",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "PSU 9V", x: 0, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 1000 }, sketch: "" },
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 5, z: 0, rotationY: 0, params: { usbPowered: false }, sketch: "" },
+      ],
+      wires: [{ id: "w1", from: "psu:VCC", to: "u1:VIN", color: "#ef4444" }],
+    };
+    const vinReport = evaluateCircuit(ungroundedVin);
+    expect(vinReport.diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
+    expect(vinReport.diagnostics.some((d) => d.code === "UNDER_VOLTAGE")).toBe(false);
+
+    // 3. Isolated 9V PSU wired directly to uno:D5 without common GND -> MISSING_GROUND
+    const isolatedPin: CircuitProject = {
+      version: 1,
+      name: "IsolatedPin",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "PSU 9V", x: 0, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 1000 }, sketch: "" },
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 5, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+      ],
+      wires: [{ id: "w1", from: "psu:VCC", to: "u1:D5", color: "#ef4444" }],
+    };
+    expect(evaluateCircuit(isolatedPin).diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
+  });
 });

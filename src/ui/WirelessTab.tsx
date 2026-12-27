@@ -118,6 +118,7 @@ export const WirelessTab: React.FC<WirelessTabProps> = ({ parts, hub, snapshot, 
                     key={r}
                     type="button"
                     className="btn btn-secondary btn-sm mono"
+                    disabled={!running}
                     onClick={() => {
                       const nextPath =
                         r === "/led" ? "/led?state=on" : r === "/servo" ? "/servo?angle=140" : r;
@@ -277,6 +278,17 @@ export const WirelessTab: React.FC<WirelessTabProps> = ({ parts, hub, snapshot, 
                   </div>
                 </div>
               ))
+            )}
+
+            {boardState && boardState.bleNotifications.length > 0 && (
+              <div className="console-box" style={{ maxHeight: 80 }}>
+                {boardState.bleNotifications.slice(-10).map((n) => (
+                  <div key={n.id}>
+                    <span className="muted">NOTIFY [{n.charUuid}]: </span>
+                    <span>{n.value}</span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </>

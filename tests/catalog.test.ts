@@ -40,5 +40,17 @@ describe("catalog and serialization", () => {
       wires: [{ id: "w1", from: "u1:D13", to: "missing:ANODE", color: "#ff3b30" }],
     }));
     expect(dangling.ok).toBe(false);
+
+    const protoType = parseProject(JSON.stringify({
+      ...valid,
+      parts: [{ id: "p1", type: "toString", label: "Bad", x: 0, z: 0, rotationY: 0, params: {}, sketch: "" }],
+    }));
+    expect(protoType.ok).toBe(false);
+
+    const colonId = parseProject(JSON.stringify({
+      ...valid,
+      parts: [{ id: "bad:id", type: "arduino-uno", label: "Bad", x: 0, z: 0, rotationY: 0, params: {}, sketch: "" }],
+    }));
+    expect(colonId.ok).toBe(false);
   });
 });

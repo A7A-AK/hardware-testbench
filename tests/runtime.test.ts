@@ -137,4 +137,91 @@ describe("Arduino transpiler and SimulationRunner", () => {
     expect(httpRes.body).toBe("PONG");
     runner.stop();
   });
+
+  test("handles braceless while(true); loops, delay(60000) cancel < 50ms, unparenthesized casts, #define WiFi bypass guard, and tone() buzzer voltage", async () => {
+    // 1. #define macro bypass on arduino-uno must still be blocked
+    const macroBypass = transpileIno('#define NET WiFi\nvoid setup() { NET.begin("BenchNet", "12345678"); }\nvoid loop() {}', "arduino-uno");
+    expect(macroBypass.ok).toBe(false);
+
+    // 2. Braceless while(true); and unparenthesized (int)x / (float)x casts
+    const bracelessProject: CircuitProject = {
+      version: 1,
+      name: "BracelessAndCasts",
+      parts: [
+        {
+          id: "u1",
+          type: "arduino-uno",
+          label: "Uno",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            void setup() {
+              float f = 3.9;
+              int n = (int)f;
+              float f2 = (float)n + 0.5;
+              Serial.println(n);
+              Serial.println(f2);
+              while (true);
+            }
+            void loop() {}
+          `,
+        },
+      ],
+      wires: [],
+    };
+    const r1 = new SimulationRunner();
+    expect(r1.start(bracelessProject).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(r1.getSnapshot().serialLogs.some((l) => l.text.trim() === "3")).toBe(true);
+    expect(r1.getSnapshot().serialLogs.some((l) => l.text.trim() === "3.5")).toBe(true);
+    const t0 = performance.now();
+    r1.stop();
+    expect(performance.now() - t0).toBeLessThan(50);
+
+    // 3. Long delay(60000) stops in < 50 ms and tone() on ESP32 buzzer emits no UNDER_VOLTAGE warning
+    const toneProj: CircuitProject = {
+      version: 1,
+      name: "ToneAndDelay",
+      parts: [
+        {
+          id: "e1",
+          type: "esp32-devkit",
+          label: "ESP32",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            void setup() {
+              pinMode(18, OUTPUT);
+              tone(18, 1800);
+              delay(60000);
+            }
+            void loop() {}
+          `,
+        },
+        { id: "b1", type: "buzzer", label: "Buzzer", x: 4, z: 0, rotationY: 0, params: {}, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "e1:GPIO18", to: "b1:POS", color: "#f97316" },
+        { id: "w2", from: "e1:GND1", to: "b1:NEG", color: "#262930" },
+      ],
+    };
+    const r2 = new SimulationRunner();
+    // Simulate React StrictMode mount -> dispose -> remount lifecycle
+    r2.dispose();
+    expect(r2.start(toneProj).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 35));
+    const snap = r2.getSnapshot();
+    expect(snap.buzzerFreqHz["b1"]).toBe(1800);
+    expect(snap.electrical.diagnostics.some((d) => d.code === "UNDER_VOLTAGE")).toBe(false);
+    // Verify wireless hub listener is still alive after dispose -> start
+    r2.getWirelessHub().wifiConnect("e1", "BenchNet", "12345678");
+    expect(r2.getSnapshot().electrical.boardPower["e1"]?.radioCurrentMa).toBe(80);
+    const t1 = performance.now();
+    r2.stop();
+    expect(performance.now() - t1).toBeLessThan(50);
+  });
 });

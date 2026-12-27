@@ -44,13 +44,13 @@ export function parseProject(raw: string): ParseProjectResult {
     if (!p || typeof p !== "object") {
       return { ok: false, error: `Part at index ${i} is not an object.` };
     }
-    if (typeof p.id !== "string" || p.id.trim().length === 0) {
-      return { ok: false, error: `Part at index ${i} is missing a valid id.` };
+    if (typeof p.id !== "string" || p.id.trim().length === 0 || p.id.includes(":")) {
+      return { ok: false, error: `Part at index ${i} is missing a valid id (cannot be empty or contain ':').` };
     }
     if (partIds.has(p.id)) {
       return { ok: false, error: `Duplicate part id '${p.id}'.` };
     }
-    if (typeof p.type !== "string" || !(p.type in PART_CATALOG)) {
+    if (typeof p.type !== "string" || !Object.prototype.hasOwnProperty.call(PART_CATALOG, p.type)) {
       return { ok: false, error: `Part '${p.id}' has unknown type '${String(p.type)}'.` };
     }
     if (typeof p.x !== "number" || !Number.isFinite(p.x) || typeof p.z !== "number" || !Number.isFinite(p.z)) {

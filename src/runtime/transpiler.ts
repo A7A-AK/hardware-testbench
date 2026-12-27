@@ -124,42 +124,90 @@ function unmaskStrings(src: string, strings: string[]): string {
 }
 
 function injectLoopYields(code: string): string {
-  // Inject `await __yield();` into every for/while/do block body
-  let out = code.replace(/\b(for|while)\s*\(/g, (match) => match);
+  // Inject `await __yield();` into every braced, empty (`while(true);`), or single-statement for/while/do loop
   let result = "";
   let i = 0;
-  while (i < out.length) {
-    const slice = out.slice(i);
+  let pendingDoWhile = 0;
+  let braceDepth = 0;
+  const doBraceDepths: number[] = [];
+
+  while (i < code.length) {
+    const ch = code[i]!;
+    if (ch === "{") {
+      braceDepth++;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth--;
+      result += ch;
+      i++;
+      if (doBraceDepths.length > 0 && doBraceDepths[doBraceDepths.length - 1] === braceDepth) {
+        doBraceDepths.pop();
+        pendingDoWhile++;
+      }
+      continue;
+    }
+
+    const slice = code.slice(i);
+    const doMatch = slice.match(/^do\s*\{/);
+    if (doMatch && (i === 0 || !/\w/.test(code[i - 1]!))) {
+      doBraceDepths.push(braceDepth);
+      braceDepth++;
+      result += doMatch[0] + " await __yield(); ";
+      i += doMatch[0].length;
+      continue;
+    }
+
     const loopMatch = slice.match(/^(for|while)\s*\(/);
-    if (loopMatch && (i === 0 || !/\w/.test(out[i - 1]!))) {
+    if (loopMatch && (i === 0 || !/\w/.test(code[i - 1]!))) {
+      const kw = loopMatch[1]!;
       const kwLen = loopMatch[0].length;
       result += loopMatch[0];
       i += kwLen;
       let depth = 1;
-      while (i < out.length && depth > 0) {
-        const c = out[i]!;
+      while (i < code.length && depth > 0) {
+        const c = code[i]!;
         if (c === "(") depth++;
         else if (c === ")") depth--;
         result += c;
         i++;
       }
-      while (i < out.length && /\s/.test(out[i]!)) {
-        result += out[i]!;
+      // Trailing `while (...)` of a `do { ... } while (...);` statement must not be wrapped
+      if (kw === "while" && pendingDoWhile > 0) {
+        pendingDoWhile--;
+        continue;
+      }
+      let ws = "";
+      while (i < code.length && /\s/.test(code[i]!)) {
+        ws += code[i]!;
         i++;
       }
-      if (out[i] === "{") {
-        result += "{ await __yield(); ";
+      if (code[i] === "{") {
+        braceDepth++;
+        result += ws + "{ await __yield(); ";
         i++;
+      } else if (code[i] === ";") {
+        result += ws + "{ await __yield(); }";
+        i++;
+      } else {
+        // Single-statement braceless loop: wrap statement up to terminating semicolon at paren-depth 0
+        let stmt = "";
+        let pDepth = 0;
+        while (i < code.length) {
+          const sc = code[i]!;
+          stmt += sc;
+          i++;
+          if (sc === "(") pDepth++;
+          else if (sc === ")") pDepth--;
+          else if (sc === ";" && pDepth <= 0) break;
+        }
+        result += ws + `{ await __yield(); ${stmt} }`;
       }
       continue;
     }
-    const doMatch = slice.match(/^do\s*\{/);
-    if (doMatch && (i === 0 || !/\w/.test(out[i - 1]!))) {
-      result += doMatch[0] + " await __yield(); ";
-      i += doMatch[0].length;
-      continue;
-    }
-    result += out[i]!;
+    result += ch;
     i++;
   }
   return result;
@@ -223,6 +271,11 @@ export function transpileIno(
   const { masked, strings } = maskStrings(body);
   body = masked;
 
+  // Expand #define macros BEFORE checking ESP32-only identifiers so `#define NET WiFi` cannot bypass the Uno guard
+  for (const [macro, replacement] of defines.entries()) {
+    body = body.replace(new RegExp(`\\b${macro}\\b`, "g"), replacement);
+  }
+
   // Check ESP32-only radio identifiers on Arduino Uno even without #include
   if (boardType === "arduino-uno" && errors.length === 0) {
     const bodyLines = body.split("\n");
@@ -241,11 +294,6 @@ export function transpileIno(
 
   if (errors.length > 0) {
     return { ok: false, code: "", errors, warnings };
-  }
-
-  // Expand #define macros
-  for (const [macro, replacement] of defines.entries()) {
-    body = body.replace(new RegExp(`\\b${macro}\\b`, "g"), replacement);
   }
 
   // Replace C++ pointer member access `->` with `.`
@@ -302,9 +350,10 @@ export function transpileIno(
   body = body.replace(new RegExp(`${chainExpr}\\.length\\(\\)`, "g"), "$1.length");
   body = body.replace(new RegExp(`${chainExpr}\\.equals\\(([^)]+)\\)`, "g"), "($1 === $2)");
 
-  // C-style numeric casts `(float)x`, `(int)x`, `(long)x`
-  body = body.replace(/\(\s*(?:float|double|long|unsigned\s+long)\s*\)/g, "Number");
-  body = body.replace(/\(\s*int\s*\)/g, "Math.trunc");
+  // C-style numeric casts `(float)x`, `(int)x`, `(int)(a / b)`
+  const castOperand = "(\\([^()]*\\)|[A-Za-z_]\\w*(?:\\([^()]*\\))?(?:\\.[A-Za-z_]\\w*(?:\\([^()]*\\))?)*|\\d+(?:\\.\\d+)?)";
+  body = body.replace(new RegExp(`\\(\\s*(?:float|double|long|unsigned\\s+long)\\s*\\)\\s*${castOperand}`, "g"), "Number($1)");
+  body = body.replace(new RegExp(`\\(\\s*int\\s*\\)\\s*${castOperand}`, "g"), "Math.trunc($1)");
 
   // Async hardware calls
   body = body.replace(/\bdelay\s*\(/g, "await __hw.delay(");

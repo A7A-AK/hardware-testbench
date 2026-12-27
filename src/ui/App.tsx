@@ -128,6 +128,15 @@ export const App: React.FC = () => {
     }
   }, [running, buzzerMuted, sim]);
 
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        void audioRef.current.ctx.close();
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
   // Three.js viewport lifecycle
   const viewportHostRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<WorkbenchViewport | null>(null);
