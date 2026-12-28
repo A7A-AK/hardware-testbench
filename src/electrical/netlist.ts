@@ -56,8 +56,8 @@ export function buildNetlist(project: CircuitProject, closedButtons?: Set<string
       uf.add(pinKey(part.id, pin.id));
     }
 
-    // Internal PCB ground plane connects all GND pins on the same board
-    if (isBoardType(part.type)) {
+    // Internal PCB ground plane connects all GND pins on boards and PCA9685 driver
+    if (isBoardType(part.type) || part.type === "pca9685-driver") {
       const gndPins = def.pins.filter((p) => p.role === "ground");
       for (let i = 1; i < gndPins.length; i++) {
         uf.union(pinKey(part.id, gndPins[0]!.id), pinKey(part.id, gndPins[i]!.id));

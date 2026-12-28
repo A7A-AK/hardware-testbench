@@ -1041,6 +1041,8 @@ export class SimulationRunner {
       sensorDistances,
       supplyEnabled: { ...this.supplyEnabled },
       servoAngles: { ...this.servoAngles },
+      motorSpeeds: {},
+      armJoints: {},
       buzzerFreqHz: { ...this.buzzerFreqHz },
       oledBuffers: { ...this.oledBuffers },
       pressedButtons: pressedObj,
