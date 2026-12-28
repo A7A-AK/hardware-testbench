@@ -149,6 +149,38 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
         </div>
       )}
 
+      {p.type === "l298n-driver" && (
+        <div className="row" style={{ fontSize: 12 }}>
+          <label className="row" style={{ gap: 4 }}>
+            <input
+              type="checkbox"
+              disabled={running}
+              checked={p.params.enaJumper !== false}
+              onChange={(e) => onUpdatePartParam(p.id, "enaJumper", e.target.checked)}
+            />
+            <span>ENA Jumper</span>
+          </label>
+          <label className="row" style={{ gap: 4 }}>
+            <input
+              type="checkbox"
+              disabled={running}
+              checked={p.params.enbJumper !== false}
+              onChange={(e) => onUpdatePartParam(p.id, "enbJumper", e.target.checked)}
+            />
+            <span>ENB Jumper</span>
+          </label>
+          <label className="row" style={{ gap: 4 }}>
+            <input
+              type="checkbox"
+              disabled={running}
+              checked={p.params.reg5vEnabled !== false}
+              onChange={(e) => onUpdatePartParam(p.id, "reg5vEnabled", e.target.checked)}
+            />
+            <span>5V Reg</span>
+          </label>
+        </div>
+      )}
+
       {p.type === "dc-supply" && (
         <div className="row">
           <select

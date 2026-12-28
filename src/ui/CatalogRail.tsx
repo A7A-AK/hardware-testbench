@@ -10,7 +10,7 @@ interface CatalogRailProps {
 const GROUPS: Array<{ id: PartCategory; label: string }> = [
   { id: "boards", label: "Boards" },
   { id: "power", label: "Power & Prototyping" },
-  { id: "outputs", label: "Outputs & Passives" },
+  { id: "outputs", label: "Outputs, Motors & Drivers" },
   { id: "inputs", label: "Inputs & Sensors" },
 ];
 
@@ -34,7 +34,7 @@ export const CatalogRail: React.FC<CatalogRailProps> = ({ disabled, onAddPart })
         <input
           className="input"
           type="search"
-          placeholder="Filter 13 parts..."
+          placeholder={`Filter ${CATALOG_LIST.length} parts...`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
