@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { getPartDef } from "../src/catalog/parts";
 import type { PartType } from "../src/types/circuit";
 import { buildPartMesh, computeArmJointRadians, resistorColorBands } from "../src/viewport/meshes";
+import { findNearestPinCandidate } from "../src/viewport/workbench-viewport";
 
 describe("3D mesh helpers", () => {
   test("computes accurate 4-band resistor color codes", () => {
@@ -47,5 +48,26 @@ describe("3D mesh helpers", () => {
         expect(handle.pinMeshes.has(pin.id)).toBe(true);
       }
     }
+  });
+
+  test("findNearestPinCandidate picks closest pin within radiusPx and returns null beyond radiusPx", () => {
+    const picked = findNearestPinCandidate(
+      100,
+      100,
+      [
+        { id: "a", screenX: 120, screenY: 100 },
+        { id: "b", screenX: 110, screenY: 105 },
+      ],
+      26
+    );
+    expect(picked?.id).toBe("b");
+
+    const missed = findNearestPinCandidate(
+      100,
+      100,
+      [{ id: "far", screenX: 140, screenY: 100 }],
+      26
+    );
+    expect(missed).toBeNull();
   });
 });
