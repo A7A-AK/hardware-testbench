@@ -22,5 +22,6 @@
       "pattern": "ammark.dev/testbench/*",
       "zone_name": "ammark.dev"
     }
-  ]
+  ],
+  "previews": {}
 }
