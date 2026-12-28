@@ -22,7 +22,7 @@ export interface SolveOptions {
 export interface VoltageSourceSpec {
   id: string;
   label: string;
-  kind: "power" | "gpio" | "sensor";
+  kind: "power" | "gpio" | "sensor" | "driver";
   partId: string;
   pinId: string;
   posNet: string;
@@ -61,6 +61,8 @@ export interface DCSolution {
   ledCurrentsMa: Map<string, number>;
   gpioCurrentsMa: Map<string, number>; // pinKey -> absolute mA sourced/sunk
   supplyCurrentsMa: Map<string, number>; // partId -> mA
+  driverCurrentsMa: Map<string, number>; // l298n partId -> total output mA
+  driverChannelMaxMa: Map<string, number>; // l298n partId -> max single-channel mA
   boardPowerInfo: Map<string, BoardPowerInfo>;
   shortedNets: Set<string>;
   conflicts: ShortConflict[];
@@ -268,6 +270,13 @@ function collectSources(
       resistors.push({
         netA: graph.pinToNet.get(pinKey(part.id, "A"))!,
         netB: graph.pinToNet.get(pinKey(part.id, "B"))!,
+        ohms,
+      });
+    } else if (part.type === "dc-motor-wheel") {
+      const ohms = Math.max(5, Number(part.params.resistanceOhms ?? 30));
+      resistors.push({
+        netA: graph.pinToNet.get(pinKey(part.id, "M+"))!,
+        netB: graph.pinToNet.get(pinKey(part.id, "M-"))!,
         ohms,
       });
     } else if (part.type === "potentiometer") {
@@ -734,9 +743,153 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
     }
   }
 
-  // Pass 3 (final): Full solve including active powered sensor outputs
+  // Pass 3: Evaluate active L298N H-bridge motor drivers from pass2 node voltages
+  const driverSources: VoltageSourceSpec[] = [];
+  const driverVsNets = new Map<string, string>();
+  const existingPowerNets = new Set(pass2Pre.sources.filter((s) => s.kind === "power").map((s) => s.posNet));
+
+  for (const part of project.parts) {
+    if (part.type !== "l298n-driver") continue;
+    const vsNet = graph.pinToNet.get(pinKey(part.id, "VS"));
+    const gndNet = graph.pinToNet.get(pinKey(part.id, "GND"));
+    if (!vsNet || !gndNet) continue;
+    const vsV = pass2.netVoltages.get(vsNet);
+    const gndV = pass2.netVoltages.get(gndNet);
+    const vsDom = pass2.netGroundDomain.get(vsNet);
+    const gndDom = pass2.netGroundDomain.get(gndNet);
+    if (
+      vsV === null ||
+      vsV === undefined ||
+      gndV === null ||
+      gndV === undefined ||
+      !vsDom ||
+      vsDom !== gndDom
+    ) {
+      continue;
+    }
+    const vsDiff = vsV - gndV;
+    if (vsDiff < 4.5) continue;
+    driverVsNets.set(part.id, vsNet);
+
+    // Onboard 5V regulator output (active when VS >= 6.8V and reg5vEnabled)
+    const reg5vNet = graph.pinToNet.get(pinKey(part.id, "5V"))!;
+    if (part.params.reg5vEnabled !== false && vsDiff >= 6.8 && !existingPowerNets.has(reg5vNet)) {
+      driverSources.push({
+        id: `${part.id}:5V`,
+        label: `${part.label} 5V Reg`,
+        kind: "driver",
+        partId: part.id,
+        pinId: "5V",
+        posNet: reg5vNet,
+        gndNet,
+        voltage: 5.0,
+        sourceResistanceOhms: 0,
+      });
+    }
+
+    const readLogicHigh = (pinId: string): boolean => {
+      const n = graph.pinToNet.get(pinKey(part.id, pinId));
+      if (!n) return false;
+      const dom = pass2.netGroundDomain.get(n);
+      if (!dom || dom !== gndDom) return false;
+      const v = pass2.netVoltages.get(n);
+      return v !== null && v !== undefined && v - gndV >= 2.0;
+    };
+
+    const readEnableDuty = (pinId: string, jumperOn: boolean): number => {
+      const n = graph.pinToNet.get(pinKey(part.id, pinId));
+      if (!n) return 0;
+      const pinsOnNet = graph.netToPins.get(n) ?? [];
+      if (pinsOnNet.length <= 1) return jumperOn ? 1.0 : 0.0;
+      const dom = pass2.netGroundDomain.get(n);
+      if (!dom || dom !== gndDom) return 0;
+      // Prefer exact GPIO PWM duty when driven by an MCU OUTPUT pin (supports 3.3V ESP32 & 5V Uno equally)
+      if (options.boardPinStates) {
+        for (const pk of pinsOnNet) {
+          const idx = pk.indexOf(":");
+          if (idx <= 0) continue;
+          const bId = pk.slice(0, idx);
+          const pId = pk.slice(idx + 1);
+          const st = options.boardPinStates[bId]?.[pId];
+          if (st?.mode === "OUTPUT") {
+            return Math.max(0, Math.min(1, st.pwmDuty));
+          }
+        }
+      }
+      const v = pass2.netVoltages.get(n);
+      return v !== null && v !== undefined && v - gndV >= 2.0 ? 1.0 : 0.0;
+    };
+
+    const channels: Array<{
+      enPin: string;
+      jumper: boolean;
+      inA: string;
+      inB: string;
+      outA: string;
+      outB: string;
+    }> = [
+      {
+        enPin: "ENA",
+        jumper: part.params.enaJumper !== false,
+        inA: "IN1",
+        inB: "IN2",
+        outA: "OUT1",
+        outB: "OUT2",
+      },
+      {
+        enPin: "ENB",
+        jumper: part.params.enbJumper !== false,
+        inA: "IN3",
+        inB: "IN4",
+        outA: "OUT3",
+        outB: "OUT4",
+      },
+    ];
+
+    for (const ch of channels) {
+      const duty = readEnableDuty(ch.enPin, ch.jumper);
+      if (duty <= 0.02) continue;
+      const hiA = readLogicHigh(ch.inA);
+      const hiB = readLogicHigh(ch.inB);
+      if (!hiA && !hiB) continue; // Coast (high-Z)
+
+      const outANet = graph.pinToNet.get(pinKey(part.id, ch.outA))!;
+      const outBNet = graph.pinToNet.get(pinKey(part.id, ch.outB))!;
+      const vDrive = Math.max(0, vsDiff - 1.4) * duty;
+      const vA = hiA && !hiB ? vDrive : 0;
+      const vB = !hiA && hiB ? vDrive : 0;
+
+      driverSources.push(
+        {
+          id: `${part.id}:${ch.outA}`,
+          label: `${part.label} ${ch.outA}`,
+          kind: "driver",
+          partId: part.id,
+          pinId: ch.outA,
+          posNet: outANet,
+          gndNet,
+          voltage: vA,
+          sourceResistanceOhms: 0,
+        },
+        {
+          id: `${part.id}:${ch.outB}`,
+          label: `${part.label} ${ch.outB}`,
+          kind: "driver",
+          partId: part.id,
+          pinId: ch.outB,
+          posNet: outBNet,
+          gndNet,
+          voltage: vB,
+          sourceResistanceOhms: 0,
+        }
+      );
+    }
+  }
+
+  // Pass 4 (final): Full solve including active powered sensor outputs and L298N H-bridge outputs
   const finalData = collectSources(project, graph, boardPowerInfo, options, poweredSensors);
-  const finalPass = solvePass(graph, finalData.sources, finalData.resistors, finalData.leds, clampShorts);
+  const allFinalSources = [...finalData.sources, ...driverSources];
+  const finalPass = solvePass(graph, allFinalSources, finalData.resistors, finalData.leds, clampShorts);
 
   const pinVoltages: Record<string, number | null> = {};
   for (const [pk, netId] of graph.pinToNet.entries()) {
@@ -745,12 +898,37 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
 
   const gpioCurrentsMa = new Map<string, number>();
   const supplyCurrentsMa = new Map<string, number>();
+  const driverCurrentsMa = new Map<string, number>();
+  const driverChannelMaxMa = new Map<string, number>();
+
   for (const s of finalData.sources) {
     const ma = finalPass.sourceCurrentsMa.get(s.id) ?? 0;
     if (s.kind === "gpio") {
       gpioCurrentsMa.set(pinKey(s.partId, s.pinId), ma);
     } else if (s.kind === "power") {
       supplyCurrentsMa.set(s.partId, (supplyCurrentsMa.get(s.partId) ?? 0) + ma);
+    }
+  }
+
+  // Aggregate L298N output currents and reflect motor draw back onto the upstream VS power supply
+  for (const [driverId, vsNet] of driverVsNets.entries()) {
+    const iOut1 = finalPass.sourceCurrentsMa.get(`${driverId}:OUT1`) ?? 0;
+    const iOut2 = finalPass.sourceCurrentsMa.get(`${driverId}:OUT2`) ?? 0;
+    const iOut3 = finalPass.sourceCurrentsMa.get(`${driverId}:OUT3`) ?? 0;
+    const iOut4 = finalPass.sourceCurrentsMa.get(`${driverId}:OUT4`) ?? 0;
+    const iChA = Math.max(iOut1, iOut2);
+    const iChB = Math.max(iOut3, iOut4);
+    const i5v = finalPass.sourceCurrentsMa.get(`${driverId}:5V`) ?? 0;
+    const totalMa = iChA + iChB + i5v;
+    driverCurrentsMa.set(driverId, totalMa);
+    driverChannelMaxMa.set(driverId, Math.max(iChA, iChB));
+    if (totalMa > 0) {
+      for (const s of finalData.sources) {
+        if (s.kind === "power" && s.posNet === vsNet) {
+          supplyCurrentsMa.set(s.partId, (supplyCurrentsMa.get(s.partId) ?? 0) + totalMa);
+          break;
+        }
+      }
     }
   }
 
@@ -762,6 +940,8 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
     ledCurrentsMa: finalPass.ledCurrentsMa,
     gpioCurrentsMa,
     supplyCurrentsMa,
+    driverCurrentsMa,
+    driverChannelMaxMa,
     boardPowerInfo,
     shortedNets: finalPass.shortedNets,
     conflicts: finalPass.conflicts,
