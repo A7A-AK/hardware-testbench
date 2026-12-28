@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { CATALOG_LIST, getBreadboardInternalEdges, getPartDef, getPinDef, pinKey } from "../src/catalog/parts";
 import { parseProject, serializeProject } from "../src/catalog/serialize";
 import { buildNetlist } from "../src/electrical/netlist";
+import type { CircuitProject } from "../src/types/circuit";
 
 describe("catalog and serialization", () => {
   test("catalog defines all 18 parts with unique pin ids and ratings", () => {
@@ -40,8 +41,8 @@ describe("catalog and serialization", () => {
   });
 
   test("pca9685-driver internally bonds GND and GND_V in buildNetlist and serializes all 5 new parts", () => {
-    const project = {
-      version: 1 as const,
+    const project: CircuitProject = {
+      version: 1,
       name: "Motors and Arm",
       parts: [
         { id: "m1", type: "dc-motor-wheel" as const, label: "Motor 1", x: 0, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
