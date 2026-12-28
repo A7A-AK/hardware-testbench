@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getPartDef, isBoardType } from "../catalog/parts";
+import { getPartDef, isBoardType, WIRE_COLORS } from "../catalog/parts";
 import { parseProject, serializeProject } from "../catalog/serialize";
 import { evaluateCircuit } from "../electrical/erc";
 import { createEmptyProject, getPresetById } from "../examples/presets";
@@ -13,10 +13,12 @@ import type {
 } from "../types/circuit";
 import { snapToGrid } from "../viewport/meshes";
 import {
+  isValidPinEndpoint,
   WorkbenchViewport,
   type HoverPinInfo,
   type InteractionMode,
   type PerformanceStats,
+  type WireStartInfo,
 } from "../viewport/workbench-viewport";
 import type { WirelessHubSnapshot } from "../wireless/hub";
 import { CatalogRail } from "./CatalogRail";
@@ -53,9 +55,29 @@ export const App: React.FC = () => {
   const [activeBoardId, setActiveBoardId] = useState<string | null>("uno1");
   const [activeTab, setActiveTab] = useState<InspectorTab>("code");
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 900px)").matches
+      : false
+  );
+  const [mobileSheet, setMobileSheet] = useState<null | "parts" | "inspector">(null);
+  const [mobileSheetExpanded, setMobileSheetExpanded] = useState(false);
+  const [wireStartInfo, setWireStartInfo] = useState<WireStartInfo | null>(null);
   const [focusedDiagId, setFocusedDiagId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [buzzerMuted, setBuzzerMuted] = useState(true);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 900px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsMobile(e.matches);
+      if (!e.matches) setMobileSheet(null);
+    };
+    setIsMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   // Imperative DOM refs for high-frequency hover tooltip & FPS badge (zero React re-renders!)
   const tooltipRef = useRef<HTMLDivElement>(null);
@@ -181,6 +203,9 @@ export const App: React.FC = () => {
 
   const handleCreateWire = useCallback((from: string, to: string, color: string) => {
     setProject((prev) => {
+      if (from === to || !isValidPinEndpoint(prev.parts, from) || !isValidPinEndpoint(prev.parts, to)) {
+        return prev;
+      }
       const exists = prev.wires.some(
         (w) => (w.from === from && w.to === to) || (w.from === to && w.to === from)
       );
@@ -311,6 +336,7 @@ export const App: React.FC = () => {
       onSelectWire: setSelectedWireId,
       onMovePart: handleMovePart,
       onCreateWire: handleCreateWire,
+      onWireStartChange: setWireStartInfo,
       onHoverPin: handleHoverPin,
       onButtonChange: handleButtonChange,
       onPotChange: handlePotChange,
@@ -369,11 +395,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const t = setTimeout(() => viewportRef.current?.resize(), 50);
     return () => clearTimeout(t);
-  }, [drawerCollapsed]);
+  }, [drawerCollapsed, isMobile]);
 
   // Actions
   const handleSelectPreset = (id: string) => {
     if (running) runner.stop();
+    viewportRef.current?.cancelWire();
     setPresetId(id);
     const next = id === "empty" ? createEmptyProject() : getPresetById(id);
     setProject(next);
@@ -408,6 +435,7 @@ export const App: React.FC = () => {
     setProject((prev) => ({ ...prev, parts: [...prev.parts, newPart] }));
     setSelectedPartId(id);
     if (isBoardType(type)) setActiveBoardId(id);
+    if (isMobile) setMobileSheet(null);
   };
 
   const handleRotatePart = useCallback((id: string) => {
@@ -420,6 +448,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleDeletePart = useCallback((id: string) => {
+    viewportRef.current?.cancelWire();
     setProject((prev) => ({
       ...prev,
       parts: prev.parts.filter((p) => p.id !== id),
@@ -442,11 +471,12 @@ export const App: React.FC = () => {
       setSim(runner.getSnapshot());
       if (!res.ok) {
         setActiveTab("code");
-        setDrawerCollapsed(false);
+        if (isMobile) setMobileSheet("inspector");
+        else setDrawerCollapsed(false);
         showToast("Sketch error detected. Check the Code tab.", true);
       }
     }
-  }, [running, runner, project, showToast]);
+  }, [running, runner, project, showToast, isMobile]);
 
   const handleSaveJson = () => {
     const json = serializeProject(project);
@@ -467,6 +497,7 @@ export const App: React.FC = () => {
       return;
     }
     if (running) runner.stop();
+    viewportRef.current?.cancelWire();
     setProject(parsed.project);
     setSim(null);
     setSelectedPartId(null);
@@ -481,6 +512,7 @@ export const App: React.FC = () => {
   const handleFocusDiagnostic = (diag: ElectricalDiagnostic | null) => {
     setFocusedDiagId(diag?.id ?? null);
     viewportRef.current?.focusFault(diag);
+    if (diag && isMobile) setMobileSheet(null);
   };
 
   // Keyboard shortcuts
@@ -512,6 +544,110 @@ export const App: React.FC = () => {
 
   const selectedPart = project.parts.find((p) => p.id === selectedPartId) ?? null;
   const selectedWire = project.wires.find((w) => w.id === selectedWireId) ?? null;
+  const errorCount = electrical.diagnostics.filter((d) => d.severity === "error").length;
+  const warnCount = electrical.diagnostics.filter((d) => d.severity === "warning").length;
+
+  const openInspectorTab = (tab: InspectorTab) => {
+    setActiveTab(tab);
+    if (isMobile) {
+      setMobileSheet((cur) => (cur === "inspector" && activeTab === tab ? null : "inspector"));
+    } else {
+      setDrawerCollapsed(false);
+    }
+  };
+
+  const renderInspectorTabsHeader = (showDesktopCollapse: boolean) => (
+    <div className="inspector-tabs">
+      {(["code", "electrical", "monitor", "wireless"] as InspectorTab[]).map((tab) => (
+        <button
+          key={tab}
+          type="button"
+          className={`tab-btn ${activeTab === tab ? "active" : ""}`}
+          onClick={() => setActiveTab(tab)}
+        >
+          {tab === "code"
+            ? "Code"
+            : tab === "electrical"
+            ? "Electrical"
+            : tab === "monitor"
+            ? "Monitor"
+            : "Wireless"}
+        </button>
+      ))}
+      {showDesktopCollapse && (
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          style={{ width: 24, padding: 0 }}
+          title="Collapse inspector"
+          onClick={() => setDrawerCollapsed(true)}
+        >
+          ›
+        </button>
+      )}
+    </div>
+  );
+
+  const renderInspectorBody = () => (
+    <div className="inspector-body">
+      {activeTab === "code" && (
+        <CodeTab
+          parts={project.parts}
+          activeBoardId={activeBoardId}
+          onSelectBoard={setActiveBoardId}
+          onUpdateSketch={(boardId, sketch) => {
+            setProject((prev) => ({
+              ...prev,
+              parts: prev.parts.map((p) => (p.id === boardId ? { ...p, sketch } : p)),
+            }));
+          }}
+          boardStatus={sim?.boardStatus ?? {}}
+          running={running}
+        />
+      )}
+
+      {activeTab === "electrical" && (
+        <ElectricalTab
+          electrical={electrical}
+          focusedDiagId={focusedDiagId}
+          onFocusDiagnostic={handleFocusDiagnostic}
+        />
+      )}
+
+      {activeTab === "monitor" && (
+        <MonitorTab
+          parts={project.parts}
+          sim={sim}
+          running={running}
+          buzzerMuted={buzzerMuted}
+          onToggleBuzzerMute={() => setBuzzerMuted((m) => !m)}
+          onClearSerial={() => runner.clearSerial()}
+          onButtonChange={handleButtonChange}
+          onPotChange={handlePotChange}
+          onResetBoard={handleResetBoard}
+          onToggleSupply={handleToggleSupply}
+          onSensorChange={(partId, key, val) => {
+            setProject((prev) => ({
+              ...prev,
+              parts: prev.parts.map((p) =>
+                p.id === partId ? { ...p, params: { ...p.params, [key]: val } } : p
+              ),
+            }));
+            runner.setSensorValues(partId, { [key]: val });
+          }}
+        />
+      )}
+
+      {activeTab === "wireless" && (
+        <WirelessTab
+          parts={project.parts}
+          hub={runner.getWirelessHub()}
+          snapshot={wirelessSnap}
+          running={running}
+        />
+      )}
+    </div>
+  );
 
   return (
     <div className="workbench-shell">
@@ -523,10 +659,7 @@ export const App: React.FC = () => {
         wireColor={wireColor}
         onChangeWireColor={setWireColor}
         electrical={electrical}
-        onOpenElectrical={() => {
-          setDrawerCollapsed(false);
-          setActiveTab("electrical");
-        }}
+        onOpenElectrical={() => openInspectorTab("electrical")}
         running={running}
         onToggleRun={handleToggleRun}
         onFitView={() => viewportRef.current?.fitCircuit()}
@@ -535,7 +668,7 @@ export const App: React.FC = () => {
       />
 
       <div className="workbench-body">
-        <CatalogRail disabled={running} onAddPart={handleAddPart} />
+        {!isMobile && <CatalogRail disabled={running} onAddPart={handleAddPart} />}
 
         <main className="viewport-stage">
           <div ref={viewportHostRef} className="viewport-canvas-host" />
@@ -543,7 +676,45 @@ export const App: React.FC = () => {
           {running && (
             <div className="sim-lock-banner">
               <span className="status-dot ok" />
-              <span>Simulation running · Click buttons, reset, PSU switch, or drag pots &amp; sonar targets in 3D</span>
+              <span>
+                {isMobile
+                  ? "Running · Tap buttons, PSU, or drag pots"
+                  : "Simulation running · Click buttons, reset, PSU switch, or drag pots & sonar targets in 3D"}
+              </span>
+            </div>
+          )}
+
+          {!running && mode === "wire" && (
+            <div className="wire-banner">
+              <span>
+                {wireStartInfo
+                  ? `From ${wireStartInfo.label} · Tap target pin`
+                  : "Wire mode · Tap a pin to start"}
+              </span>
+              {isMobile && (
+                <div className="swatch-row" style={{ padding: 0 }}>
+                  {WIRE_COLORS.slice(0, 5).map((c) => (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      className={`swatch ${wireColor === c.hex ? "active" : ""}`}
+                      style={{ background: c.hex }}
+                      aria-label={`Wire color ${c.name}`}
+                      onClick={() => setWireColor(c.hex)}
+                    />
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  if (wireStartInfo) viewportRef.current?.cancelWire();
+                  else setMode("select");
+                }}
+              >
+                {wireStartInfo ? "Cancel" : "Done"}
+              </button>
             </div>
           )}
 
@@ -553,134 +724,141 @@ export const App: React.FC = () => {
 
           <div ref={tooltipRef} className="pin-tooltip" style={{ display: "none", left: 0, top: 0 }} />
 
-          <SelectionBar
-            running={running}
-            selectedPart={selectedPart}
-            selectedWire={selectedWire}
-            electrical={electrical}
-            onRotatePart={handleRotatePart}
-            onDeletePart={handleDeletePart}
-            onUpdatePartParam={(id, key, value) => {
-              setProject((prev) => ({
-                ...prev,
-                parts: prev.parts.map((p) =>
-                  p.id === id ? { ...p, params: { ...p.params, [key]: value } } : p
-                ),
-              }));
-            }}
-            onUpdateWireColor={(id, color) => {
-              setProject((prev) => ({
-                ...prev,
-                wires: prev.wires.map((w) => (w.id === id ? { ...w, color } : w)),
-              }));
-            }}
-            onDeleteWire={handleDeleteWire}
-          />
+          {(!isMobile || mobileSheet === null) && (
+            <SelectionBar
+              running={running}
+              selectedPart={selectedPart}
+              selectedWire={selectedWire}
+              electrical={electrical}
+              onRotatePart={handleRotatePart}
+              onDeletePart={handleDeletePart}
+              onUpdatePartParam={(id, key, value) => {
+                setProject((prev) => ({
+                  ...prev,
+                  parts: prev.parts.map((p) =>
+                    p.id === id ? { ...p, params: { ...p.params, [key]: value } } : p
+                  ),
+                }));
+              }}
+              onUpdateWireColor={(id, color) => {
+                setProject((prev) => ({
+                  ...prev,
+                  wires: prev.wires.map((w) => (w.id === id ? { ...w, color } : w)),
+                }));
+              }}
+              onDeleteWire={handleDeleteWire}
+            />
+          )}
         </main>
 
-        <aside className={`inspector-drawer ${drawerCollapsed ? "collapsed" : ""}`}>
-          {drawerCollapsed ? (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              style={{ margin: 6, padding: 0, width: 26 }}
-              title="Expand inspector"
-              onClick={() => setDrawerCollapsed(false)}
-            >
-              ‹
-            </button>
-          ) : (
-            <>
-              <div className="inspector-tabs">
-                {(["code", "electrical", "monitor", "wireless"] as InspectorTab[]).map((tab) => (
+        {!isMobile && (
+          <aside className={`inspector-drawer ${drawerCollapsed ? "collapsed" : ""}`}>
+            {drawerCollapsed ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ margin: 6, padding: 0, width: 26 }}
+                title="Expand inspector"
+                onClick={() => setDrawerCollapsed(false)}
+              >
+                ‹
+              </button>
+            ) : (
+              <>
+                {renderInspectorTabsHeader(true)}
+                {renderInspectorBody()}
+              </>
+            )}
+          </aside>
+        )}
+
+        {isMobile && mobileSheet !== null && (
+          <>
+            <div className="mobile-sheet-backdrop" onClick={() => setMobileSheet(null)} />
+            <section className={`mobile-sheet ${mobileSheetExpanded ? "expanded" : ""}`}>
+              <div className="mobile-sheet-header">
+                <span className="panel-title">
+                  {mobileSheet === "parts" ? "Component Catalog" : "Inspector"}
+                </span>
+                <div className="row">
                   <button
-                    key={tab}
                     type="button"
-                    className={`tab-btn ${activeTab === tab ? "active" : ""}`}
-                    onClick={() => setActiveTab(tab)}
+                    className="btn btn-secondary btn-sm"
+                    title={mobileSheetExpanded ? "Shrink sheet" : "Expand sheet"}
+                    onClick={() => setMobileSheetExpanded((e) => !e)}
                   >
-                    {tab === "code"
-                      ? "Code"
-                      : tab === "electrical"
-                      ? "Electrical"
-                      : tab === "monitor"
-                      ? "Monitor"
-                      : "Wireless"}
+                    {mobileSheetExpanded ? "▾" : "▴"}
                   </button>
-                ))}
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  style={{ width: 24, padding: 0 }}
-                  title="Collapse inspector"
-                  onClick={() => setDrawerCollapsed(true)}
-                >
-                  ›
-                </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    aria-label="Close panel"
+                    onClick={() => setMobileSheet(null)}
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
 
-              <div className="inspector-body">
-                {activeTab === "code" && (
-                  <CodeTab
-                    parts={project.parts}
-                    activeBoardId={activeBoardId}
-                    onSelectBoard={setActiveBoardId}
-                    onUpdateSketch={(boardId, sketch) => {
-                      setProject((prev) => ({
-                        ...prev,
-                        parts: prev.parts.map((p) => (p.id === boardId ? { ...p, sketch } : p)),
-                      }));
-                    }}
-                    boardStatus={sim?.boardStatus ?? {}}
-                    running={running}
-                  />
-                )}
-
-                {activeTab === "electrical" && (
-                  <ElectricalTab
-                    electrical={electrical}
-                    focusedDiagId={focusedDiagId}
-                    onFocusDiagnostic={handleFocusDiagnostic}
-                  />
-                )}
-
-                {activeTab === "monitor" && (
-                  <MonitorTab
-                    parts={project.parts}
-                    sim={sim}
-                    running={running}
-                    buzzerMuted={buzzerMuted}
-                    onToggleBuzzerMute={() => setBuzzerMuted((m) => !m)}
-                    onClearSerial={() => runner.clearSerial()}
-                    onButtonChange={handleButtonChange}
-                    onPotChange={handlePotChange}
-                    onResetBoard={handleResetBoard}
-                    onToggleSupply={handleToggleSupply}
-                    onSensorChange={(partId, key, val) => {
-                      setProject((prev) => ({
-                        ...prev,
-                        parts: prev.parts.map((p) =>
-                          p.id === partId ? { ...p, params: { ...p.params, [key]: val } } : p
-                        ),
-                      }));
-                      runner.setSensorValues(partId, { [key]: val });
-                    }}
-                  />
-                )}
-
-                {activeTab === "wireless" && (
-                  <WirelessTab
-                    parts={project.parts}
-                    hub={runner.getWirelessHub()}
-                    snapshot={wirelessSnap}
-                    running={running}
-                  />
-                )}
-              </div>
-            </>
-          )}
-        </aside>
+              {mobileSheet === "parts" ? (
+                <CatalogRail disabled={running} onAddPart={handleAddPart} />
+              ) : (
+                <>
+                  {renderInspectorTabsHeader(false)}
+                  {renderInspectorBody()}
+                </>
+              )}
+            </section>
+          </>
+        )}
       </div>
+
+      {isMobile && (
+        <nav className="mobile-dock" aria-label="Mobile workspace tools">
+          <button
+            type="button"
+            className={`dock-btn ${mobileSheet === "parts" ? "active" : ""}`}
+            onClick={() => setMobileSheet((cur) => (cur === "parts" ? null : "parts"))}
+          >
+            Parts
+          </button>
+          <button
+            type="button"
+            className={`dock-btn ${mode === "wire" && !running ? "active" : ""}`}
+            disabled={running}
+            onClick={() => {
+              setMobileSheet(null);
+              setMode((m) => (m === "wire" ? "select" : "wire"));
+            }}
+          >
+            Wire
+          </button>
+          <button
+            type="button"
+            className={`dock-btn ${mobileSheet === "inspector" && activeTab === "code" ? "active" : ""}`}
+            onClick={() => openInspectorTab("code")}
+          >
+            Code
+          </button>
+          <button
+            type="button"
+            className={`dock-btn ${mobileSheet === "inspector" && activeTab === "electrical" ? "active" : ""}`}
+            onClick={() => openInspectorTab("electrical")}
+          >
+            <span className={`status-dot ${errorCount > 0 ? "err" : warnCount > 0 ? "warn" : "ok"}`} />
+            <span>Check</span>
+          </button>
+          <button
+            type="button"
+            className={`dock-btn ${
+              mobileSheet === "inspector" && (activeTab === "monitor" || activeTab === "wireless") ? "active" : ""
+            }`}
+            onClick={() => openInspectorTab("monitor")}
+          >
+            Monitor
+          </button>
+        </nav>
+      )}
 
       {toast && (
         <div className={`toast-banner ${toast.isError ? "error" : ""}`}>{toast.text}</div>

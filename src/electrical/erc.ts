@@ -217,6 +217,9 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
 
     if (
       part.type === "servo-sg90" ||
+      part.type === "servo-mg996r" ||
+      part.type === "robot-arm-4dof" ||
+      part.type === "pca9685-driver" ||
       part.type === "oled-ssd1306" ||
       part.type === "hc-sr04" ||
       part.type === "dht22" ||
@@ -285,6 +288,12 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
             ? 0
             : part.type === "servo-sg90"
             ? 45
+            : part.type === "servo-mg996r"
+            ? 180
+            : part.type === "robot-arm-4dof"
+            ? 260
+            : part.type === "pca9685-driver"
+            ? 10
             : part.type === "oled-ssd1306"
             ? 18
             : part.type === "hc-sr04"
@@ -304,17 +313,17 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
         componentStates[part.id] = { partId: part.id, powered: false, currentMa: 0 };
       }
 
-      // 9. Static I2C OLED pin check
-      if (part.type === "oled-ssd1306") {
-        for (const [oledPin, requiredCap] of [
+      // 9. Static I2C pin check for OLED and PCA9685
+      if (part.type === "oled-ssd1306" || part.type === "pca9685-driver") {
+        for (const [i2cPin, requiredCap] of [
           ["SDA", "i2c-sda"],
           ["SCL", "i2c-scl"],
         ] as const) {
-          const oledKey = pinKey(part.id, oledPin);
-          const netId = graph.pinToNet.get(oledKey)!;
+          const i2cKey = pinKey(part.id, i2cPin);
+          const netId = graph.pinToNet.get(i2cKey)!;
           const netPins = graph.netToPins.get(netId) ?? [];
           for (const otherKey of netPins) {
-            if (otherKey === oledKey) continue;
+            if (otherKey === i2cKey) continue;
             const { partId: otherId, pinId: otherPinId } = parsePinKey(otherKey);
             const otherPart = graph.partsById.get(otherId);
             if (!otherPart || !isBoardType(otherPart.type)) continue;
@@ -322,25 +331,230 @@ export function evaluateCircuit(project: CircuitProject, options: SolveOptions =
             if (otherDef && !otherDef.capabilities.includes(requiredCap)) {
               const expectedHint =
                 otherPart.type === "arduino-uno"
-                  ? oledPin === "SDA"
+                  ? i2cPin === "SDA"
                     ? "A4/SDA"
                     : "A5/SCL"
-                  : oledPin === "SDA"
+                  : i2cPin === "SDA"
                   ? "GPIO21/SDA"
                   : "GPIO22/SCL";
               pushDiag(
                 "warning",
                 "UNSUPPORTED_PIN_MODE",
-                `I2C ${oledPin} wired to non-I2C pin ${otherPart.label}:${otherPinId}`,
-                `${part.label} ${oledPin} is connected to ${otherPart.label} ${otherPinId}, which does not carry hardware I2C ${oledPin}.`,
-                `Rewire ${part.label} ${oledPin} to ${otherPart.label} ${expectedHint}.`,
+                `I2C ${i2cPin} wired to non-I2C pin ${otherPart.label}:${otherPinId}`,
+                `${part.label} ${i2cPin} is connected to ${otherPart.label} ${otherPinId}, which does not carry hardware I2C ${i2cPin}.`,
+                `Rewire ${part.label} ${i2cPin} to ${otherPart.label} ${expectedHint}.`,
                 [part.id, otherPart.id],
-                [oledKey, otherKey],
+                [i2cKey, otherKey],
                 getNetWires(netId, graph.netWires)
               );
             }
           }
         }
+      }
+
+      // Optional V+ servo rail validation on PCA9685
+      if (part.type === "pca9685-driver") {
+        const vPlusKey = pinKey(part.id, "V+");
+        const vPlusNet = graph.pinToNet.get(vPlusKey)!;
+        if ((graph.netToPins.get(vPlusNet)?.length ?? 0) > 1) {
+          const vPlus = sol.netVoltages.get(vPlusNet);
+          const vPlusDom = sol.netGroundDomain.get(vPlusNet);
+          if (vPlus !== null && vPlus !== undefined && vn !== null && vn !== undefined && vPlusDom && vPlusDom === nDom) {
+            const diff = vPlus - vn;
+            if (diff < -0.5) {
+              pushDiag(
+                "error",
+                "REVERSE_POLARITY",
+                `Reverse polarity on ${part.label} V+`,
+                `${part.label} V+ (${vPlus.toFixed(2)}V) is below GND (${vn.toFixed(2)}V).`,
+                `Swap the V+ and GND_V wires on ${part.label}.`,
+                [part.id],
+                [vPlusKey, negKey]
+              );
+            } else if (diff > 0.5 && diff < 4.75) {
+              pushDiag(
+                "warning",
+                "UNDER_VOLTAGE",
+                `Under-voltage on ${part.label} V+`,
+                `${part.label} V+ receives ${diff.toFixed(2)}V, below its 4.8V servo rail minimum.`,
+                `Supply 5V-6V to ${part.label} V+.`,
+                [part.id],
+                [vPlusKey]
+              );
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (part.type === "dc-motor-wheel") {
+      const ohms = Math.max(5, Number(part.params.resistanceOhms ?? 30));
+      const pKey = pinKey(part.id, "M+");
+      const mKey = pinKey(part.id, "M-");
+      const pNet = graph.pinToNet.get(pKey)!;
+      const mNet = graph.pinToNet.get(mKey)!;
+      const vp = sol.netVoltages.get(pNet);
+      const vm = sol.netVoltages.get(mNet);
+      const pDom = sol.netGroundDomain.get(pNet);
+      const mDom = sol.netGroundDomain.get(mNet);
+
+      if (vp !== null && vp !== undefined && vm !== null && vm !== undefined && pDom && pDom === mDom) {
+        const vDiff = vp - vm;
+        const absV = Math.abs(vDiff);
+        const currentMa = (absV / ohms) * 1000;
+        if (absV > 12.2) {
+          pushDiag(
+            "error",
+            "OVER_VOLTAGE",
+            `Over-voltage on ${part.label}`,
+            `${part.label} receives ${absV.toFixed(2)}V, exceeding its 12V maximum rating.`,
+            "Lower the motor supply voltage to 6V-9V.",
+            [part.id],
+            [pKey, mKey]
+          );
+        }
+        componentStates[part.id] = {
+          partId: part.id,
+          powered: absV >= 1.2,
+          vccVoltage: Number(vDiff.toFixed(2)),
+          currentMa: Number(currentMa.toFixed(1)),
+          active: absV >= 1.2,
+        };
+      } else {
+        const oneSideDriven =
+          (vp !== null && vp !== undefined && Math.abs(vp) > 0.5) ||
+          (vm !== null && vm !== undefined && Math.abs(vm) > 0.5);
+        if (oneSideDriven) {
+          pushDiag(
+            "warning",
+            "MISSING_GROUND",
+            `${part.label} missing return path`,
+            `${part.label} has voltage on one terminal without a closed return path on the other terminal.`,
+            `Connect both ${part.label} M+ and M- to an L298N channel (OUT1/OUT2 or OUT3/OUT4) or a supply.`,
+            [part.id],
+            [pKey, mKey]
+          );
+        }
+        componentStates[part.id] = { partId: part.id, powered: false, vccVoltage: 0, currentMa: 0, active: false };
+      }
+      continue;
+    }
+
+    if (part.type === "l298n-driver") {
+      const vsKey = pinKey(part.id, "VS");
+      const gndKey = pinKey(part.id, "GND");
+      const vsNet = graph.pinToNet.get(vsKey)!;
+      const gndNet = graph.pinToNet.get(gndKey)!;
+      const vsV = sol.netVoltages.get(vsNet);
+      const gndV = sol.netVoltages.get(gndNet);
+      const vsDom = sol.netGroundDomain.get(vsNet);
+      const gndDom = sol.netGroundDomain.get(gndNet);
+      const vsWired = (graph.netToPins.get(vsNet)?.length ?? 0) > 1;
+      const gndWired = (graph.netToPins.get(gndNet)?.length ?? 0) > 1;
+
+      if (vsV !== null && vsV !== undefined && vsV > 0.5 && (!gndWired || gndV === null || gndV === undefined || vsDom !== gndDom)) {
+        pushDiag(
+          "warning",
+          "MISSING_GROUND",
+          `${part.label} missing common ground`,
+          `${part.label} 12V (VS) is at ${vsV.toFixed(2)}V, but GND does not share a return with the motor supply.`,
+          `Connect ${part.label} GND to your motor power supply GND.`,
+          [part.id],
+          [vsKey, gndKey]
+        );
+        componentStates[part.id] = { partId: part.id, powered: false, vccVoltage: vsV, currentMa: 0 };
+        continue;
+      }
+
+      // Check logic control pins against L298N GND domain (catches missing Uno/ESP32 <-> L298N common GND)
+      const logicPins = ["ENA", "IN1", "IN2", "IN3", "IN4", "ENB"];
+      let logicMissingGnd = false;
+      for (const lPin of logicPins) {
+        const lKey = pinKey(part.id, lPin);
+        const lNet = graph.pinToNet.get(lKey)!;
+        if ((graph.netToPins.get(lNet)?.length ?? 0) <= 1) continue;
+        const lDom = sol.netGroundDomain.get(lNet);
+        const lV = sol.netVoltages.get(lNet);
+        if (lDom && gndDom && lDom !== gndDom) {
+          logicMissingGnd = true;
+          pushDiag(
+            "warning",
+            "MISSING_GROUND",
+            `${part.label} logic missing common GND`,
+            `${part.label} ${lPin} is wired to a controller whose GND is not connected to ${part.label} GND.`,
+            `Connect a GND wire between your microcontroller GND and ${part.label} GND.`,
+            [part.id],
+            [lKey, gndKey],
+            getNetWires(lNet, graph.netWires)
+          );
+          break;
+        }
+        if (!gndDom && lV !== null && lV !== undefined && lV > 0.5) {
+          logicMissingGnd = true;
+          pushDiag(
+            "warning",
+            "MISSING_GROUND",
+            `${part.label} missing GND reference`,
+            `${part.label} ${lPin} receives ${lV.toFixed(2)}V while ${part.label} GND is floating.`,
+            `Connect ${part.label} GND to both your power supply GND and controller GND.`,
+            [part.id],
+            [lKey, gndKey]
+          );
+          break;
+        }
+      }
+
+      if (vsV !== null && vsV !== undefined && gndV !== null && gndV !== undefined && vsDom && vsDom === gndDom) {
+        const diff = vsV - gndV;
+        if (diff < -0.5) {
+          pushDiag(
+            "error",
+            "REVERSE_POLARITY",
+            `Reverse polarity on ${part.label}`,
+            `${part.label} GND (${gndV.toFixed(2)}V) is higher than 12V/VS (${vsV.toFixed(2)}V).`,
+            `Swap the VS (12V) and GND wires on ${part.label}.`,
+            [part.id],
+            [vsKey, gndKey]
+          );
+          componentStates[part.id] = { partId: part.id, powered: false, vccVoltage: diff, currentMa: 0 };
+          continue;
+        }
+        if (vsWired && diff > 0.5 && diff < 4.95) {
+          pushDiag(
+            "warning",
+            "UNDER_VOLTAGE",
+            `Under-voltage on ${part.label}`,
+            `${part.label} 12V (VS) receives ${diff.toFixed(2)}V, below its 5.0V minimum.`,
+            `Power ${part.label} VS from a 6V-12V DC supply.`,
+            [part.id],
+            [vsKey]
+          );
+        }
+        const totalMa = sol.driverCurrentsMa.get(part.id) ?? 0;
+        const maxChMa = sol.driverChannelMaxMa.get(part.id) ?? 0;
+        const overloaded = maxChMa > 2000 || totalMa > 4000;
+        if (overloaded) {
+          pushDiag(
+            "warning",
+            "BOARD_CURRENT_LIMIT",
+            `${part.label} output current limit exceeded`,
+            `${part.label} output current reached ${Math.max(maxChMa, totalMa).toFixed(0)} mA (rated 2000 mA/ch, 4000 mA total).`,
+            "Reduce motor supply voltage or motor load current.",
+            [part.id],
+            [vsKey]
+          );
+        }
+        componentStates[part.id] = {
+          partId: part.id,
+          powered: diff >= 4.5,
+          vccVoltage: Number(diff.toFixed(2)),
+          currentMa: Number(totalMa.toFixed(1)),
+          overloaded,
+          active: diff >= 4.5 && !logicMissingGnd && totalMa > 0.5,
+        };
+      } else {
+        componentStates[part.id] = { partId: part.id, powered: false, currentMa: 0 };
       }
       continue;
     }

@@ -218,4 +218,222 @@ describe("DC nodal solver and ERC", () => {
     expect(hotReport.componentStates["r1"]?.powerMw ?? 0).toBeGreaterThan(250);
     expect(hotReport.componentStates["psu"]?.overloaded).toBe(true);
   });
+
+  test("flags BOARD_CURRENT_LIMIT when dc-motor-wheel is wired directly to Arduino GPIO", () => {
+    const directMotor: CircuitProject = {
+      version: 1,
+      name: "DirectMotor",
+      parts: [
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 0, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Motor 1", x: 5, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "u1:D9", to: "m1:M+", color: "#3b82f6" },
+        { id: "w2", from: "m1:M-", to: "u1:GND1", color: "#262930" },
+      ],
+    };
+    const report = evaluateCircuit(directMotor, {
+      boardPinStates: {
+        u1: { D9: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 } },
+      },
+    });
+    expect(report.diagnostics.some((d) => d.code === "BOARD_CURRENT_LIMIT" && d.severity === "error")).toBe(true);
+    expect(report.componentStates["m1"]?.currentMa ?? 0).toBeGreaterThan(100);
+  });
+
+  test("models L298N forward, reverse, PWM scaling, 5V regulator, ESP32 3.3V PWM, disabled jumper, and missing common GND", () => {
+    const baseCar: CircuitProject = {
+      version: 1,
+      name: "L298NCar",
+      parts: [
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 0, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+        { id: "psu", type: "dc-supply", label: "9V Batt", x: -5, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 2000, enabled: true }, sketch: "" },
+        { id: "drv", type: "l298n-driver", label: "L298N", x: 5, z: 0, rotationY: 0, params: { enaJumper: true, enbJumper: true, reg5vEnabled: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Left Motor", x: 10, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "drv:VS", color: "#ef4444" },
+        { id: "w2", from: "psu:GND", to: "drv:GND", color: "#262930" },
+        { id: "w3", from: "u1:GND1", to: "drv:GND", color: "#262930" },
+        { id: "w4", from: "u1:D7", to: "drv:IN1", color: "#3b82f6" },
+        { id: "w5", from: "u1:D8", to: "drv:IN2", color: "#22c55e" },
+        { id: "w6", from: "drv:OUT1", to: "m1:M+", color: "#f97316" },
+        { id: "w7", from: "drv:OUT2", to: "m1:M-", color: "#eab308" },
+      ],
+    };
+
+    // 1. Forward with unwired ENA (jumper on): Vdrive = 9 - 1.4 = 7.6V, 5V reg = 5V, motor ~253mA
+    const fwd = evaluateCircuit(baseCar, {
+      boardPinStates: {
+        u1: {
+          D7: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+          D8: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+        },
+      },
+    });
+    expect(fwd.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect((fwd.pinVoltages["drv:OUT1"] ?? 0) - (fwd.pinVoltages["drv:OUT2"] ?? 0)).toBeCloseTo(7.6, 1);
+    expect(fwd.pinVoltages["drv:5V"] ?? 0).toBeCloseTo(5.0, 1);
+    expect(fwd.componentStates["m1"]?.currentMa ?? 0).toBeCloseTo(253.3, 0);
+    expect(fwd.componentStates["psu"]?.currentMa ?? 0).toBeGreaterThanOrEqual(250);
+
+    // 2. Reverse at 50% PWM on ENA
+    const pwmCar: CircuitProject = {
+      ...baseCar,
+      wires: [...baseCar.wires, { id: "w8", from: "u1:D5", to: "drv:ENA", color: "#a855f7" }],
+    };
+    const revHalf = evaluateCircuit(pwmCar, {
+      boardPinStates: {
+        u1: {
+          D5: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 0.5 },
+          D7: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+          D8: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+        },
+      },
+    });
+    expect((revHalf.pinVoltages["drv:OUT1"] ?? 0) - (revHalf.pinVoltages["drv:OUT2"] ?? 0)).toBeCloseTo(-3.8, 1);
+
+    // 3. Coast (IN1=LOW, IN2=LOW)
+    const coast = evaluateCircuit(baseCar, {
+      boardPinStates: {
+        u1: {
+          D7: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+          D8: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+        },
+      },
+    });
+    expect(coast.componentStates["m1"]?.currentMa ?? 0).toBe(0);
+
+    // 4. Unwired ENA with enaJumper: false -> off
+    const noJumper: CircuitProject = {
+      ...baseCar,
+      parts: baseCar.parts.map((p) => (p.id === "drv" ? { ...p, params: { ...p.params, enaJumper: false } } : p)),
+    };
+    const stopped = evaluateCircuit(noJumper, {
+      boardPinStates: {
+        u1: {
+          D7: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+          D8: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+        },
+      },
+    });
+    expect(stopped.componentStates["m1"]?.currentMa ?? 0).toBe(0);
+
+    // 5. ESP32 3.3V GPIO PWM duty 1.0 on ENA -> full 7.6V (not 66%)
+    const espCar: CircuitProject = {
+      version: 1,
+      name: "EspL298N",
+      parts: [
+        { id: "esp", type: "esp32-devkit", label: "ESP32", x: 0, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+        { id: "psu", type: "dc-supply", label: "9V Batt", x: -5, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 2000, enabled: true }, sketch: "" },
+        { id: "drv", type: "l298n-driver", label: "L298N", x: 5, z: 0, rotationY: 0, params: { enaJumper: false, enbJumper: true, reg5vEnabled: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Motor", x: 10, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "drv:VS", color: "#ef4444" },
+        { id: "w2", from: "psu:GND", to: "drv:GND", color: "#262930" },
+        { id: "w3", from: "esp:GND1", to: "drv:GND", color: "#262930" },
+        { id: "w4", from: "esp:GPIO25", to: "drv:ENA", color: "#a855f7" },
+        { id: "w5", from: "esp:GPIO26", to: "drv:IN1", color: "#3b82f6" },
+        { id: "w6", from: "esp:GPIO27", to: "drv:IN2", color: "#22c55e" },
+        { id: "w7", from: "drv:OUT1", to: "m1:M+", color: "#f97316" },
+        { id: "w8", from: "drv:OUT2", to: "m1:M-", color: "#eab308" },
+      ],
+    };
+    const espFwd = evaluateCircuit(espCar, {
+      boardPinStates: {
+        esp: {
+          GPIO25: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+          GPIO26: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+          GPIO27: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+        },
+      },
+    });
+    expect((espFwd.pinVoltages["drv:OUT1"] ?? 0) - (espFwd.pinVoltages["drv:OUT2"] ?? 0)).toBeCloseTo(7.6, 1);
+
+    // 6. Missing common GND between Uno and L298N -> motor stays off & reports MISSING_GROUND
+    const noCommonGnd: CircuitProject = {
+      ...baseCar,
+      wires: baseCar.wires.filter((w) => w.id !== "w3"),
+    };
+    const ungrounded = evaluateCircuit(noCommonGnd, {
+      boardPinStates: {
+        u1: {
+          D7: { mode: "OUTPUT", digitalValue: 1, pwmDuty: 1 },
+          D8: { mode: "OUTPUT", digitalValue: 0, pwmDuty: 0 },
+        },
+      },
+    });
+    expect(ungrounded.componentStates["m1"]?.currentMa ?? 0).toBe(0);
+    expect(ungrounded.diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
+
+    // 7. L298N onboard 5V regulator wired directly to ENA & IN1 (with jumper off) powers motor cleanly
+    const selfRegCar: CircuitProject = {
+      version: 1,
+      name: "L298NSelf5V",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "9V Batt", x: -5, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 2000, enabled: true }, sketch: "" },
+        { id: "drv", type: "l298n-driver", label: "L298N", x: 5, z: 0, rotationY: 0, params: { enaJumper: false, enbJumper: false, reg5vEnabled: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Motor", x: 10, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "drv:VS", color: "#ef4444" },
+        { id: "w2", from: "psu:GND", to: "drv:GND", color: "#262930" },
+        { id: "w3", from: "drv:5V", to: "drv:ENA", color: "#ef4444" },
+        { id: "w4", from: "drv:5V", to: "drv:IN1", color: "#3b82f6" },
+        { id: "w5", from: "drv:GND", to: "drv:IN2", color: "#262930" },
+        { id: "w6", from: "drv:OUT1", to: "m1:M+", color: "#f97316" },
+        { id: "w7", from: "drv:OUT2", to: "m1:M-", color: "#eab308" },
+      ],
+    };
+    const selfReg = evaluateCircuit(selfRegCar);
+    expect(selfReg.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect((selfReg.pinVoltages["drv:OUT1"] ?? 0) - (selfReg.pinVoltages["drv:OUT2"] ?? 0)).toBeCloseTo(7.6, 1);
+    expect(selfReg.componentStates["m1"]?.currentMa ?? 0).toBeGreaterThan(200);
+  });
+
+  test("validates MG996R, PCA9685 I2C pins, and 4-DOF arm voltage bounds", () => {
+    const goodProj: CircuitProject = {
+      version: 1,
+      name: "ArmValid",
+      parts: [
+        { id: "u1", type: "arduino-uno", label: "Uno", x: 0, z: 0, rotationY: 0, params: { usbPowered: true }, sketch: "" },
+        { id: "sv", type: "servo-mg996r", label: "MG996R", x: 4, z: 0, rotationY: 0, params: { angle: 90 }, sketch: "" },
+        { id: "pca", type: "pca9685-driver", label: "PCA9685", x: 4, z: 4, rotationY: 0, params: { address: 64 }, sketch: "" },
+        { id: "arm", type: "robot-arm-4dof", label: "Arm", x: 9, z: 4, rotationY: 0, params: { base: 90, shoulder: 90, elbow: 90, gripper: 45 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "u1:5V", to: "sv:VCC", color: "#ef4444" },
+        { id: "w2", from: "u1:GND1", to: "sv:GND", color: "#262930" },
+        { id: "w3", from: "u1:5V", to: "pca:VCC", color: "#ef4444" },
+        { id: "w4", from: "u1:GND1", to: "pca:GND", color: "#262930" },
+        { id: "w5", from: "u1:A4", to: "pca:SDA", color: "#3b82f6" },
+        { id: "w6", from: "u1:A5", to: "pca:SCL", color: "#a855f7" },
+        { id: "w7", from: "u1:5V", to: "arm:VCC", color: "#ef4444" },
+        { id: "w8", from: "u1:GND1", to: "arm:GND", color: "#262930" },
+      ],
+    };
+    const okRep = evaluateCircuit(goodProj);
+    expect(okRep.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(okRep.componentStates["sv"]?.powered).toBe(true);
+    expect(okRep.componentStates["sv"]?.currentMa).toBe(180);
+    expect(okRep.componentStates["pca"]?.powered).toBe(true);
+    expect(okRep.componentStates["arm"]?.powered).toBe(true);
+    expect(okRep.componentStates["arm"]?.currentMa).toBe(260);
+
+    const badProj: CircuitProject = {
+      ...goodProj,
+      wires: [
+        { id: "w1", from: "u1:5V", to: "pca:VCC", color: "#ef4444" },
+        { id: "w2", from: "u1:GND1", to: "pca:GND", color: "#262930" },
+        { id: "w3", from: "u1:D2", to: "pca:SDA", color: "#3b82f6" },
+        { id: "w4", from: "u1:A5", to: "pca:SCL", color: "#a855f7" },
+        { id: "w5", from: "u1:3.3V", to: "arm:VCC", color: "#f97316" },
+        { id: "w6", from: "u1:GND1", to: "arm:GND", color: "#262930" },
+      ],
+    };
+    const badRep = evaluateCircuit(badProj);
+    expect(badRep.diagnostics.some((d) => d.code === "UNSUPPORTED_PIN_MODE")).toBe(true);
+    expect(badRep.diagnostics.some((d) => d.code === "UNDER_VOLTAGE")).toBe(true);
+  });
 });

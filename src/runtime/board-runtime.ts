@@ -2,6 +2,7 @@ import { getPartDef, getPinDef, isBoardType, pinKey } from "../catalog/parts";
 import { evaluateCircuit } from "../electrical/erc";
 import { buildNetlist, traceDigitalSignal, type NetlistGraph } from "../electrical/netlist";
 import type {
+  ArmJointAngles,
   BoardPinMode,
   BoardPinState,
   BoardRuntimeStatus,
@@ -30,6 +31,18 @@ export interface StartResult {
 const OLED_W = 128;
 const OLED_H = 64;
 
+export function mapPulseUsToAngle(us: number): number {
+  const n = Number(us);
+  const clamped = Math.max(500, Math.min(2500, Number.isFinite(n) ? n : 1500));
+  return Math.round(((clamped - 500) / 2000) * 180);
+}
+
+export function computeMotorRpm(vDiff: number, maxRpm = 200): number {
+  if (Math.abs(vDiff) < 1.2) return 0;
+  const scaled = Math.max(-2, Math.min(2, vDiff / 6.0)) * maxRpm;
+  return Math.round(scaled);
+}
+
 export class SimulationRunner {
   private project: CircuitProject | null = null;
   private running = false;
@@ -52,6 +65,8 @@ export class SimulationRunner {
   private nextSerialId = 1;
 
   private servoAngles: Record<string, number> = {};
+  private motorSpeeds: Record<string, number> = {};
+  private armJoints: Record<string, ArmJointAngles> = {};
   private buzzerFreqHz: Record<string, number> = {};
   private oledBuffers: Record<string, Uint8Array> = {};
   private pressedButtons = new Set<string>();
@@ -172,8 +187,15 @@ export class SimulationRunner {
       dynamicDiagnostics: this.dynamicDiagnostics,
     });
 
-    // Update buzzers driven purely by digital HIGH (without tone())
+    // Update buzzers and geared DC motors from live electrical state
     for (const part of this.project.parts) {
+      if (part.type === "dc-motor-wheel") {
+        const st = this.electrical.componentStates[part.id];
+        const vDiff = st?.vccVoltage ?? 0;
+        const maxRpm = Number(part.params.maxRpm ?? 200);
+        this.motorSpeeds[part.id] = computeMotorRpm(vDiff, maxRpm);
+        continue;
+      }
       if (part.type !== "buzzer") continue;
       const st = this.electrical.componentStates[part.id];
       const posNet = this.currentNetlist.pinToNet.get(pinKey(part.id, "POS"));
@@ -221,6 +243,8 @@ export class SimulationRunner {
     this.supplyEnabled = {};
     this.boardFactories.clear();
     this.servoAngles = {};
+    this.motorSpeeds = {};
+    this.armJoints = {};
     this.buzzerFreqHz = {};
     this.oledBuffers = {};
     this.pressedButtons.clear();
@@ -233,8 +257,17 @@ export class SimulationRunner {
         this.potPositions[part.id] = Number(part.params.position ?? 0.5);
       } else if (part.type === "dc-supply") {
         this.supplyEnabled[part.id] = part.params.enabled !== false;
-      } else if (part.type === "servo-sg90") {
+      } else if (part.type === "servo-sg90" || part.type === "servo-mg996r") {
         this.servoAngles[part.id] = Number(part.params.angle ?? 90);
+      } else if (part.type === "dc-motor-wheel") {
+        this.motorSpeeds[part.id] = 0;
+      } else if (part.type === "robot-arm-4dof") {
+        this.armJoints[part.id] = {
+          base: Number(part.params.base ?? 90),
+          shoulder: Number(part.params.shoulder ?? 90),
+          elbow: Number(part.params.elbow ?? 90),
+          gripper: Number(part.params.gripper ?? 45),
+        };
       } else if (part.type === "buzzer") {
         this.buzzerFreqHz[part.id] = 0;
       } else if (part.type === "oled-ssd1306") {
@@ -638,9 +671,41 @@ export class SimulationRunner {
       return 0;
     };
 
+    const applyServoAngleOnNet = (netId: string | undefined, deg: number) => {
+      const graph = this.currentNetlist;
+      if (!netId || !graph) return;
+      const clamped = Math.max(0, Math.min(180, Math.round(Number(deg))));
+      const jointPins: Array<[string, keyof ArmJointAngles]> = [
+        ["BASE", "base"],
+        ["SHOULDER", "shoulder"],
+        ["ELBOW", "elbow"],
+        ["GRIPPER", "gripper"],
+      ];
+      for (const p of project.parts) {
+        if (!this.electrical.componentStates[p.id]?.powered) continue;
+        if ((p.type === "servo-sg90" || p.type === "servo-mg996r") && graph.pinToNet.get(pinKey(p.id, "SIG")) === netId) {
+          this.servoAngles[p.id] = clamped;
+        } else if (p.type === "robot-arm-4dof") {
+          for (const [armPin, jointKey] of jointPins) {
+            if (graph.pinToNet.get(pinKey(p.id, armPin)) === netId) {
+              const cur = this.armJoints[p.id] ?? { base: 90, shoulder: 90, elbow: 90, gripper: 45 };
+              this.armJoints[p.id] = { ...cur, [jointKey]: clamped };
+            }
+          }
+        }
+      }
+    };
+
     const createServo = () => {
       let attachedPinId: string | null = null;
       let angle = 90;
+      const driveAngle = (deg: number) => {
+        angle = Math.max(0, Math.min(180, Math.round(Number(deg))));
+        if (!attachedPinId || !this.currentNetlist) return;
+        const net = this.currentNetlist.pinToNet.get(pinKey(board.id, attachedPinId));
+        applyServoAngleOnNet(net, angle);
+        this.scheduleNotify();
+      };
       return {
         attach: (pinArg: number | string) => {
           attachedPinId = this.resolvePinId(board, pinArg);
@@ -649,17 +714,55 @@ export class SimulationRunner {
             st.mode = "OUTPUT";
           }
         },
-        write: (deg: number) => {
-          angle = Math.max(0, Math.min(180, Math.round(Number(deg))));
-          if (!attachedPinId) return;
-          for (const sv of findPartsOnNet(attachedPinId, "servo-sg90", "SIG")) {
-            if (this.electrical.componentStates[sv.id]?.powered) {
-              this.servoAngles[sv.id] = angle;
-            }
-          }
-          this.scheduleNotify();
-        },
+        attached: () => attachedPinId !== null,
+        write: (deg: number) => driveAngle(deg),
+        writeMicroseconds: (us: number) => driveAngle(mapPulseUsToAngle(us)),
         read: () => angle,
+      };
+    };
+
+    const createPCA9685 = (_addr = 0x40) => {
+      let pwmFreq = 50;
+      const findPoweredPcas = (): PartInstance[] => {
+        const graph = this.currentNetlist;
+        if (!graph) return [];
+        const sdaPin = board.type === "arduino-uno" ? "A4" : "GPIO21";
+        const sclPin = board.type === "arduino-uno" ? "A5" : "GPIO22";
+        const sdaNet = graph.pinToNet.get(pinKey(board.id, sdaPin));
+        const sclNet = graph.pinToNet.get(pinKey(board.id, sclPin));
+        return project.parts.filter(
+          (p) =>
+            p.type === "pca9685-driver" &&
+            this.electrical.componentStates[p.id]?.powered &&
+            graph.pinToNet.get(pinKey(p.id, "SDA")) === sdaNet &&
+            graph.pinToNet.get(pinKey(p.id, "SCL")) === sclNet
+        );
+      };
+      const driveChannelUs = (channel: number, pulseUs: number) => {
+        const ch = Math.trunc(Number(channel));
+        if (ch < 0 || ch > 5 || !this.currentNetlist) return;
+        const deg = mapPulseUsToAngle(pulseUs);
+        for (const pca of findPoweredPcas()) {
+          const chNet = this.currentNetlist.pinToNet.get(pinKey(pca.id, `CH${ch}`));
+          applyServoAngleOnNet(chNet, deg);
+        }
+        this.scheduleNotify();
+      };
+      return {
+        begin: () => true,
+        setOscillatorFrequency: (_hz: number) => {},
+        setPWMFreq: (hz: number) => {
+          pwmFreq = Math.max(24, Math.min(1526, Number(hz) || 50));
+        },
+        setPWM: (channel: number, on: number, off: number) => {
+          const ticks = Math.max(0, Math.min(4096, Number(off) - Number(on)));
+          const periodUs = 1_000_000 / pwmFreq;
+          const pulseUs = (ticks / 4096) * periodUs;
+          driveChannelUs(channel, pulseUs);
+        },
+        writeMicroseconds: (channel: number, us: number) => {
+          driveChannelUs(channel, Number(us));
+        },
       };
     };
 
@@ -1006,6 +1109,7 @@ export class SimulationRunner {
       WiFi: guardedWiFi,
       BLEDevice: guardedBLE,
       createServo,
+      createPCA9685,
       createDHT,
       createSSD1306,
       createWebServer: isUno ? () => unoNoRadio("WebServer") : createWebServer,
@@ -1041,6 +1145,10 @@ export class SimulationRunner {
       sensorDistances,
       supplyEnabled: { ...this.supplyEnabled },
       servoAngles: { ...this.servoAngles },
+      motorSpeeds: { ...this.motorSpeeds },
+      armJoints: Object.fromEntries(
+        Object.entries(this.armJoints).map(([k, v]) => [k, { ...v }])
+      ),
       buzzerFreqHz: { ...this.buzzerFreqHz },
       oledBuffers: { ...this.oledBuffers },
       pressedButtons: pressedObj,

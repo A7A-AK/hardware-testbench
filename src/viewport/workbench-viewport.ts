@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { getPinDef, parsePinKey, pinKey } from "../catalog/parts";
+import { getPartDef, getPinDef, parsePinKey, pinKey } from "../catalog/parts";
 import type {
   CircuitProject,
   ElectricalDiagnostic,
@@ -43,11 +43,44 @@ export interface PerformanceStats {
   drawCalls: number;
 }
 
+export interface WireStartInfo {
+  pinKey: string;
+  label: string;
+}
+
+export function isValidPinEndpoint(parts: PartInstance[], key: string): boolean {
+  const { partId, pinId } = parsePinKey(key);
+  if (!partId || !pinId) return false;
+  const part = parts.find((p) => p.id === partId);
+  return Boolean(part && getPinDef(part.type, pinId));
+}
+
+export function findNearestPinCandidate<T extends { screenX: number; screenY: number }>(
+  tapX: number,
+  tapY: number,
+  candidates: T[],
+  radiusPx: number
+): T | null {
+  let best: T | null = null;
+  let bestDistSq = radiusPx * radiusPx;
+  for (const c of candidates) {
+    const dx = c.screenX - tapX;
+    const dy = c.screenY - tapY;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= bestDistSq) {
+      bestDistSq = dSq;
+      best = c;
+    }
+  }
+  return best;
+}
+
 export interface ViewportCallbacks {
   onSelectPart: (partId: string | null) => void;
   onSelectWire: (wireId: string | null) => void;
   onMovePart: (partId: string, x: number, z: number) => void;
   onCreateWire: (fromKey: string, toKey: string, color: string) => void;
+  onWireStartChange?: (info: WireStartInfo | null) => void;
   onHoverPin: (info: HoverPinInfo | null) => void;
   onButtonChange: (partId: string, pressed: boolean) => void;
   onPotChange: (partId: string, position: number) => void;
@@ -141,7 +174,9 @@ export class WorkbenchViewport {
   private previewWireMesh: THREE.Mesh | null = null;
   private previewWireMat = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.75 });
   private hoverHalo: THREE.Mesh;
+  private wireStartRing: THREE.Mesh;
   private faultPinMarkers = new THREE.Group();
+  private activePointers = new Set<number>();
 
   // Zero-allocation instanced particle pools (2 draw calls total)
   private smokeInstanced: THREE.InstancedMesh;
@@ -261,6 +296,14 @@ export class WorkbenchViewport {
     this.hoverHalo.visible = false;
     this.scene.add(this.hoverHalo);
 
+    this.wireStartRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.14, 0.26, 20),
+      new THREE.MeshBasicMaterial({ color: 0x828fff, side: THREE.DoubleSide })
+    );
+    this.wireStartRing.rotation.x = -Math.PI / 2;
+    this.wireStartRing.visible = false;
+    this.scene.add(this.wireStartRing);
+
     this.scene.add(this.faultPinMarkers);
 
     // Pre-allocated InstancedMesh particle pools (zero GC during burnout/shorts)
@@ -328,6 +371,7 @@ export class WorkbenchViewport {
     dom.addEventListener("pointermove", this.handlePointerMove, { passive: true });
     dom.addEventListener("pointerdown", this.handlePointerDown);
     window.addEventListener("pointerup", this.handlePointerUp);
+    window.addEventListener("pointercancel", this.handlePointerUp);
     window.addEventListener("resize", this.resize);
 
     this.resize();
@@ -339,9 +383,14 @@ export class WorkbenchViewport {
   dispose(): void {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener("pointerup", this.handlePointerUp);
+    window.removeEventListener("pointercancel", this.handlePointerUp);
     window.removeEventListener("resize", this.resize);
+    this.activePointers.clear();
     this.cancelWire();
     this.previewWireMat.dispose();
+    this.scene.remove(this.hoverHalo, this.wireStartRing);
+    disposeObject3D(this.hoverHalo);
+    disposeObject3D(this.wireStartRing);
     for (const h of this.partHandles.values()) {
       this.scene.remove(h.group);
       disposeObject3D(h.group);
@@ -429,11 +478,16 @@ export class WorkbenchViewport {
   }
 
   cancelWire(): void {
+    const hadStart = this.wireStartPinKey !== null;
     this.wireStartPinKey = null;
+    this.wireStartRing.visible = false;
     if (this.previewWireMesh) {
       this.scene.remove(this.previewWireMesh);
       this.previewWireMesh.geometry.dispose();
       this.previewWireMesh = null;
+    }
+    if (hadStart) {
+      this.callbacks.onWireStartChange?.(null);
     }
   }
 
@@ -473,6 +527,11 @@ export class WorkbenchViewport {
     const isInitialLoad = this.project === null || this.project.name !== project.name;
     this.project = project;
     this.electrical = electrical;
+
+    // Clear pending wire start if the project changed or its source part/pin was removed
+    if (this.wireStartPinKey && (isInitialLoad || !isValidPinEndpoint(project.parts, this.wireStartPinKey))) {
+      this.cancelWire();
+    }
 
     const nextIds = new Set(project.parts.map((p) => p.id));
     let structureChanged = false;
@@ -820,7 +879,7 @@ export class WorkbenchViewport {
     this.pointerClientY = ev.clientY;
   }
 
-  private pickPin(): { partId: string; pinId: string; worldPos: THREE.Vector3 } | null {
+  private pickPin(isTouch = false): { partId: string; pinId: string; worldPos: THREE.Vector3 } | null {
     if (!this.project || this.cachedPinTargets.length === 0) return null;
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const hits = this.raycaster.intersectObjects(this.cachedPinTargets, true);
@@ -834,6 +893,38 @@ export class WorkbenchViewport {
         const pinId = (ud.pinIds as string[])[hit.instanceId];
         const p = this.project.parts.find((x) => x.id === ud.partId);
         if (p && pinId) return { partId: ud.partId, pinId, worldPos: getPinWorldPos(p, pinId) };
+      }
+    }
+
+    // Touch-friendly 26px screen-space proximity fallback when raycast misses tiny pins
+    if (isTouch && this.renderer) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const candidates: Array<{
+        partId: string;
+        pinId: string;
+        worldPos: THREE.Vector3;
+        screenX: number;
+        screenY: number;
+      }> = [];
+      const proj = new THREE.Vector3();
+      for (const part of this.project.parts) {
+        const def = getPartDef(part.type);
+        for (const pin of def.pins) {
+          const worldPos = getPinWorldPos(part, pin.id);
+          proj.copy(worldPos).project(this.camera);
+          if (proj.z < -1 || proj.z > 1) continue;
+          candidates.push({
+            partId: part.id,
+            pinId: pin.id,
+            worldPos,
+            screenX: rect.left + (proj.x * 0.5 + 0.5) * rect.width,
+            screenY: rect.top + (-proj.y * 0.5 + 0.5) * rect.height,
+          });
+        }
+      }
+      const nearest = findNearestPinCandidate(this.pointerClientX, this.pointerClientY, candidates, 26);
+      if (nearest) {
+        return { partId: nearest.partId, pinId: nearest.pinId, worldPos: nearest.worldPos };
       }
     }
     return null;
@@ -974,17 +1065,42 @@ export class WorkbenchViewport {
       return;
     }
 
-    // Defer hover raycasting to once per animation frame (never 250 Hz pointermove storms)
-    if (!this.isOrbiting) {
+    // Defer hover raycasting to once per animation frame (never on touch or 250 Hz storms)
+    if (!this.isOrbiting && ev.pointerType !== "touch") {
       this.hoverDirty = true;
     }
   };
 
+  private cancelActiveDrags(): void {
+    if (this.activeButtonId) {
+      this.callbacks.onButtonChange(this.activeButtonId, false);
+      this.activeButtonId = null;
+    }
+    this.draggingPot = null;
+    this.draggingSonarId = null;
+    this.draggingPartId = null;
+    if (this.controls) this.controls.enabled = true;
+  }
+
   private handlePointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0) return;
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    this.activePointers.add(ev.pointerId);
+
+    // Multi-touch pinch/pan always wins over single-finger part/control drags
+    if (this.activePointers.size >= 2) {
+      this.cancelActiveDrags();
+      return;
+    }
+
+    const isTouch = ev.pointerType === "touch";
     this.updatePointer(ev);
     this.cameraLerpTarget = null;
     this.cameraLerpPos = null;
+
+    if (isTouch) {
+      this.hoverHalo.visible = false;
+      this.callbacks.onHoverPin(null);
+    }
 
     const inter = this.pickInteractive();
     if (inter) {
@@ -1036,11 +1152,19 @@ export class WorkbenchViewport {
     }
 
     if (this.mode === "wire") {
-      const pinHit = this.pickPin();
+      const pinHit = this.pickPin(isTouch);
       if (pinHit) {
         const pk = pinKey(pinHit.partId, pinHit.pinId);
         if (!this.wireStartPinKey) {
           this.wireStartPinKey = pk;
+          this.wireStartRing.position.set(pinHit.worldPos.x, pinHit.worldPos.y + 0.1, pinHit.worldPos.z);
+          this.wireStartRing.visible = true;
+          const part = this.project?.parts.find((p) => p.id === pinHit.partId);
+          const pDef = part ? getPinDef(part.type, pinHit.pinId) : undefined;
+          this.callbacks.onWireStartChange?.({
+            pinKey: pk,
+            label: `${part?.label ?? pinHit.partId}:${pDef?.label ?? pinHit.pinId}`,
+          });
         } else if (this.wireStartPinKey !== pk) {
           this.callbacks.onCreateWire(this.wireStartPinKey, pk, this.wireColor);
           this.cancelWire();
@@ -1064,8 +1188,13 @@ export class WorkbenchViewport {
 
     const part = this.pickPart();
     if (part) {
+      const wasAlreadySelected = this.selectedPartId === part.id;
       this.callbacks.onSelectWire(null);
       this.callbacks.onSelectPart(part.id);
+      // On touch, select first so single-finger orbit works smoothly; drag moves an already-selected part
+      if (isTouch && !wasAlreadySelected) {
+        return;
+      }
       const pt = this.getGroundPoint();
       if (pt) {
         this.draggingPartId = part.id;
@@ -1079,15 +1208,9 @@ export class WorkbenchViewport {
     }
   };
 
-  private handlePointerUp = (): void => {
-    if (this.activeButtonId) {
-      this.callbacks.onButtonChange(this.activeButtonId, false);
-      this.activeButtonId = null;
-    }
-    if (this.draggingPot) this.draggingPot = null;
-    if (this.draggingSonarId) this.draggingSonarId = null;
-    if (this.draggingPartId) this.draggingPartId = null;
-    if (this.controls) this.controls.enabled = true;
+  private handlePointerUp = (ev: PointerEvent): void => {
+    this.activePointers.delete(ev.pointerId);
+    this.cancelActiveDrags();
   };
 
   private animate = (): void => {

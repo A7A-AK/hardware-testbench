@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { getPartDef, PITCH } from "../catalog/parts";
 import type {
+  ArmJointAngles,
   ElectricalReport,
   PartInstance,
   SimulationSnapshot,
@@ -160,6 +161,29 @@ function getCachedCanvasTexture(
   return tex;
 }
 
+export function pcbSurfaceColor(hasTexture: boolean, fallbackHex: number): number {
+  return hasTexture ? 0xffffff : fallbackHex;
+}
+
+export function computeArmJointRadians(angles: ArmJointAngles): {
+  baseYaw: number;
+  shoulderPitch: number;
+  elbowPitch: number;
+  jawAngle: number;
+} {
+  const clamp = (v: number) => Math.max(0, Math.min(180, Number.isFinite(v) ? v : 90));
+  const base = clamp(angles.base);
+  const shoulder = clamp(angles.shoulder);
+  const elbow = clamp(angles.elbow);
+  const gripper = clamp(angles.gripper);
+  return {
+    baseYaw: -((base - 90) * Math.PI) / 180,
+    shoulderPitch: ((shoulder - 90) * 0.7 * Math.PI) / 180,
+    elbowPitch: ((elbow - 90) * 0.8 * Math.PI) / 180,
+    jawAngle: (gripper / 180) * 0.55,
+  };
+}
+
 export interface PartAnimRefs {
   ledDomeMat?: THREE.MeshStandardMaterial;
   ledHaloMat?: THREE.MeshBasicMaterial;
@@ -178,6 +202,25 @@ export interface PartAnimRefs {
   rfRings?: THREE.Mesh[];
   servoHorn?: THREE.Group;
   servoPhysics?: ServoPhysicsState;
+  motorWheel?: THREE.Group;
+  l298nPowerLedMat?: THREE.MeshStandardMaterial;
+  l298nEnaCap?: THREE.Mesh;
+  l298nEnbCap?: THREE.Mesh;
+  pcaPowerLedMat?: THREE.MeshStandardMaterial;
+  armPowerLedMat?: THREE.MeshStandardMaterial;
+  armPivots?: {
+    base: THREE.Group;
+    shoulder: THREE.Group;
+    elbow: THREE.Group;
+    jawL: THREE.Group;
+    jawR: THREE.Group;
+    physics: {
+      base: ServoPhysicsState;
+      shoulder: ServoPhysicsState;
+      elbow: ServoPhysicsState;
+      gripper: ServoPhysicsState;
+    };
+  };
   buzzerDisc?: THREE.Mesh;
   buzzerRings?: THREE.Mesh[];
   oledCanvas?: HTMLCanvasElement;
@@ -1083,6 +1126,352 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     group.add(hornGroup);
     anim.servoHorn = hornGroup;
     anim.servoPhysics = { angle: Number(instance.params.angle ?? 90), velocity: 0 };
+  } else if (instance.type === "servo-mg996r") {
+    const body = new THREE.Mesh(new THREE.BoxGeometry(4.0, 3.3, 1.96), SHARED_MAT.darkChassis);
+    body.position.y = 1.65;
+    body.castShadow = true;
+    const labelTex = getCachedCanvasTexture("mg996r-side", 256, 128, (ctx, cw, ch) => {
+      ctx.fillStyle = "#1d222c";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(10, 10, cw - 20, ch - 20);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 36px monospace";
+      ctx.fillText("MG996R", 44, 62);
+      ctx.fillStyle = "#f59e0b";
+      ctx.font = "bold 20px monospace";
+      ctx.fillText("METAL GEAR", 54, 98);
+    });
+    const sticker = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.4, 1.6),
+      new THREE.MeshStandardMaterial({ ...(labelTex ? { map: labelTex } : {}), roughness: 0.45 })
+    );
+    sticker.position.set(0, 1.65, 0.99);
+    const ear = new THREE.Mesh(new THREE.BoxGeometry(5.1, 0.26, 1.96), SHARED_MAT.gunmetal);
+    ear.position.y = 2.45;
+    for (const sx of [-2.25, 2.25]) {
+      for (const sz of [-0.5, 0.5]) {
+        const sh = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.3, 10), SHARED_MAT.holeDark);
+        sh.position.set(sx, 2.45, sz);
+        group.add(sh);
+      }
+    }
+    const metalCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.72, 0.45, 20), SHARED_MAT.silver);
+    metalCollar.position.set(-0.92, 3.48, 0);
+    const wireColors = [0x92400e, 0xe11d48, 0xf97316];
+    wireColors.forEach((col, i) => {
+      const seg = new THREE.Mesh(
+        new THREE.BoxGeometry(0.45, 0.1, 0.12),
+        new THREE.MeshStandardMaterial({ color: col, roughness: 0.48 })
+      );
+      seg.position.set(2.05, 0.24, -PITCH + i * PITCH);
+      group.add(seg);
+    });
+    const hdr = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.3, 0.88), SHARED_MAT.headerBlack);
+    hdr.position.set(2.25, 0.24, 0);
+    group.add(body, sticker, ear, metalCollar, hdr);
+
+    const hornGroup = new THREE.Group();
+    hornGroup.position.set(-0.92, 3.78, 0);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.22, 18), SHARED_MAT.steel);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 0.42), SHARED_MAT.steel);
+    const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.26, 12), SHARED_MAT.brass);
+    hornGroup.add(hub, arm, screw);
+    group.add(hornGroup);
+    anim.servoHorn = hornGroup;
+    anim.servoPhysics = { angle: Number(instance.params.angle ?? 90), velocity: 0 };
+  } else if (instance.type === "dc-motor-wheel") {
+    const yellowPlastic = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.38 });
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x181b22, roughness: 0.88 });
+    // Yellow TT gearbox body
+    const gearbox = new THREE.Mesh(new THREE.BoxGeometry(3.5, 1.55, 1.3), yellowPlastic);
+    gearbox.position.set(0.35, 1.35, -0.35);
+    gearbox.castShadow = true;
+    // Brushed rear cylindrical DC motor can
+    const can = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.66, 1.7, 18), SHARED_MAT.silver);
+    can.rotation.z = Math.PI / 2;
+    can.position.set(-1.65, 1.35, -0.35);
+    can.castShadow = true;
+    const endCap = new THREE.Mesh(new THREE.CylinderGeometry(0.64, 0.64, 0.22, 18), SHARED_MAT.darkChassis);
+    endCap.rotation.z = Math.PI / 2;
+    endCap.position.set(-2.5, 1.35, -0.35);
+    // Support stand under gearbox so motor sits cleanly on ESD mat
+    const stand = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.58, 1.26), SHARED_MAT.gunmetal);
+    stand.position.set(0.2, 0.29, -0.35);
+    // Terminal block at M+ / M- pins
+    const term = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.36, 0.78), SHARED_MAT.headerBlack);
+    term.position.set(-2.15, 0.2, 0);
+    // White double-D axle shaft
+    const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 1.85, 12), SHARED_MAT.whiteGear);
+    axle.rotation.x = Math.PI / 2;
+    axle.position.set(1.15, 1.56, 0.45);
+    group.add(gearbox, can, endCap, stand, term, axle);
+
+    // Spinning spoked wheel + black treaded rubber tire
+    const wheelGroup = new THREE.Group();
+    wheelGroup.position.set(1.15, 1.56, 1.15);
+    const tire = new THREE.Mesh(new THREE.CylinderGeometry(1.52, 1.52, 0.72, 24), tireMat);
+    tire.rotation.x = Math.PI / 2;
+    tire.castShadow = true;
+    const rim = new THREE.Mesh(new THREE.CylinderGeometry(1.12, 1.12, 0.76, 20), yellowPlastic);
+    rim.rotation.x = Math.PI / 2;
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.84, 14), SHARED_MAT.darkChassis);
+    hub.rotation.x = Math.PI / 2;
+    wheelGroup.add(tire, rim, hub);
+    for (let i = 0; i < 5; i++) {
+      const spoke = new THREE.Mesh(
+        new THREE.BoxGeometry(0.22, 2.05, 0.8),
+        i === 0 ? SHARED_MAT.hornWhite : SHARED_MAT.darkChassis
+      );
+      spoke.rotation.z = (i * Math.PI) / 5;
+      wheelGroup.add(spoke);
+    }
+    group.add(wheelGroup);
+    anim.motorWheel = wheelGroup;
+  } else if (instance.type === "l298n-driver") {
+    const pcbTex = getCachedCanvasTexture("l298n-pcb", 256, 256, (ctx, cw, ch) => {
+      ctx.fillStyle = "#b91c1c";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.strokeStyle = "#f8fafc";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(8, 8, cw - 16, ch - 16);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 24px monospace";
+      ctx.fillText("L298N", 88, 42);
+      ctx.font = "bold 13px monospace";
+      ctx.fillText("OUT1/2", 12, 124);
+      ctx.fillText("OUT3/4", 190, 124);
+      ctx.fillText("12V GND 5V", 14, 242);
+      ctx.fillText("ENA IN1-4 ENB", 122, 242);
+    });
+    const pcb = new THREE.Mesh(
+      new THREE.BoxGeometry(4.3, 0.22, 4.3),
+      new THREE.MeshStandardMaterial({
+        ...(pcbTex ? { map: pcbTex } : {}),
+        color: pcbSurfaceColor(Boolean(pcbTex), 0xdc2626),
+        roughness: 0.45,
+      })
+    );
+    pcb.position.y = 0.14;
+    pcb.castShadow = true;
+    pcb.receiveShadow = true;
+    group.add(pcb);
+
+    // Tall black anodized finned heatsink + Multiwatt-15 L298N IC
+    const sinkBase = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.2, 0.35), SHARED_MAT.darkChassis);
+    sinkBase.position.set(0, 1.32, -1.05);
+    sinkBase.castShadow = true;
+    group.add(sinkBase);
+    for (let i = -2; i <= 2; i++) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.2, 0.85), SHARED_MAT.gunmetal);
+      fin.position.set(i * 0.44, 1.32, -1.35);
+      fin.castShadow = true;
+      group.add(fin);
+    }
+    const ic = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.35, 0.42), SHARED_MAT.icBody);
+    ic.position.set(0, 0.96, -0.68);
+    group.add(ic);
+
+    // Dual electrolytic filter capacitors
+    for (const cx of [-0.72, 0.72]) {
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.82, 14), SHARED_MAT.darkChassis);
+      cap.position.set(cx, 0.65, 0.42);
+      const capTop = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.04, 14), SHARED_MAT.silver);
+      capTop.position.set(cx, 1.07, 0.42);
+      group.add(cap, capTop);
+    }
+
+    // Blue screw terminal blocks (OUT1/2 left, OUT3/4 right, 12V/GND/5V front-left)
+    const blueTermMat = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.4 });
+    const termLeft = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.62, 1.08), blueTermMat);
+    termLeft.position.set(-1.82, 0.48, -0.05);
+    const termRight = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.62, 1.08), blueTermMat);
+    termRight.position.set(1.82, 0.48, -0.05);
+    const termPower = new THREE.Mesh(new THREE.BoxGeometry(1.38, 0.62, 0.56), blueTermMat);
+    termPower.position.set(-1.05, 0.48, 1.82);
+    const logicHdr = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.28, 0.32), SHARED_MAT.headerBlack);
+    logicHdr.position.set(0.68, 0.32, 1.88);
+    group.add(termLeft, termRight, termPower, logicHdr);
+
+    // Removable yellow jumper caps for ENA / ENB
+    const jumperMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.38 });
+    const enaCap = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.32, 0.22), jumperMat);
+    enaCap.position.set(0.05, 0.48, 1.66);
+    const enbCap = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.32, 0.22), jumperMat);
+    enbCap.position.set(0.05 + PITCH * 5, 0.48, 1.66);
+    enaCap.visible = instance.params.enaJumper !== false;
+    enbCap.visible = instance.params.enbJumper !== false;
+    group.add(enaCap, enbCap);
+    anim.l298nEnaCap = enaCap;
+    anim.l298nEnbCap = enbCap;
+
+    // Red power LED
+    const pwrLedMat = new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xef4444,
+      emissiveIntensity: 0.05,
+      roughness: 0.3,
+    });
+    const pwrLed = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.14, 0.16), pwrLedMat);
+    pwrLed.position.set(-1.42, 0.32, 1.15);
+    group.add(pwrLed);
+    anim.l298nPowerLedMat = pwrLedMat;
+  } else if (instance.type === "pca9685-driver") {
+    const pcbTex = getCachedCanvasTexture("pca9685-pcb", 512, 256, (ctx, cw, ch) => {
+      ctx.fillStyle = "#1d4ed8";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(10, 10, cw - 20, ch - 20);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 28px monospace";
+      ctx.fillText("PCA9685 PWM", 150, 56);
+      ctx.font = "bold 18px monospace";
+      ctx.fillText("V+  GND", 206, 98);
+      ctx.fillText("CH0  CH1  CH2  CH3  CH4  CH5", 76, 224);
+    });
+    const pcb = new THREE.Mesh(
+      new THREE.BoxGeometry(6.2, 0.2, 2.5),
+      new THREE.MeshStandardMaterial({
+        ...(pcbTex ? { map: pcbTex } : {}),
+        color: pcbSurfaceColor(Boolean(pcbTex), 0x2563eb),
+        roughness: 0.42,
+      })
+    );
+    pcb.position.y = 0.14;
+    pcb.castShadow = true;
+    pcb.receiveShadow = true;
+
+    const ic = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.18, 0.95), SHARED_MAT.icBody);
+    ic.position.set(0.35, 0.3, -0.05);
+    const vTerm = new THREE.Mesh(
+      new THREE.BoxGeometry(1.05, 0.56, 0.54),
+      new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.42 })
+    );
+    vTerm.position.set(-0.05, 0.46, -0.92);
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.72, 16), SHARED_MAT.silver);
+    cap.position.set(-1.35, 0.58, -0.42);
+    const i2cHdr = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.24, 1.15), SHARED_MAT.headerBlack);
+    i2cHdr.position.set(-2.75, 0.28, -0.07);
+    const chHdr = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.24, 0.34), SHARED_MAT.headerBlack);
+    chHdr.position.set(0, 0.28, 0.95);
+    const pwrLedMat = new THREE.MeshStandardMaterial({
+      color: 0x22c55e,
+      emissive: 0x22c55e,
+      emissiveIntensity: 0.05,
+      roughness: 0.3,
+    });
+    const pwrLed = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.12, 0.16), pwrLedMat);
+    pwrLed.position.set(1.85, 0.3, -0.68);
+    group.add(pcb, ic, vTerm, cap, i2cHdr, chHdr, pwrLed);
+    anim.pcaPowerLedMat = pwrLedMat;
+  } else if (instance.type === "robot-arm-4dof") {
+    // Weighted turntable base + front 6-pin labeled header skirt
+    const baseSkirt = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.36, 1.1), SHARED_MAT.darkChassis);
+    baseSkirt.position.set(0, 0.18, 1.98);
+    const basePlate = new THREE.Mesh(new THREE.CylinderGeometry(2.15, 2.28, 0.46, 24), SHARED_MAT.darkChassis);
+    basePlate.position.y = 0.23;
+    basePlate.castShadow = true;
+    basePlate.receiveShadow = true;
+    const hdr = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.26, 0.32), SHARED_MAT.headerBlack);
+    hdr.position.set(0, 0.36, 2.35);
+    const pwrLedMat = new THREE.MeshStandardMaterial({
+      color: 0x22c55e,
+      emissive: 0x22c55e,
+      emissiveIntensity: 0.05,
+      roughness: 0.3,
+    });
+    const pwrLed = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 0.16), pwrLedMat);
+    pwrLed.position.set(-1.12, 0.42, 1.85);
+    group.add(baseSkirt, basePlate, hdr, pwrLed);
+    anim.armPowerLedMat = pwrLedMat;
+
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0x5e6ad2, roughness: 0.36, metalness: 0.25 });
+    const linkMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.42, metalness: 0.35 });
+
+    // Base yaw pivot
+    const basePivot = new THREE.Group();
+    basePivot.position.set(0, 0.48, 0);
+    const turret = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.56, 0.65, 20), SHARED_MAT.gunmetal);
+    turret.position.y = 0.32;
+    turret.castShadow = true;
+    const shoulderMount = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.9, 1.15), SHARED_MAT.darkChassis);
+    shoulderMount.position.y = 0.95;
+    basePivot.add(turret, shoulderMount);
+
+    // Shoulder pitch pivot
+    const shoulderPivot = new THREE.Group();
+    shoulderPivot.position.set(0, 1.25, 0);
+    const shoulderDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 1.38, 16), accentMat);
+    shoulderDrum.rotation.x = Math.PI / 2;
+    const lowerBeamL = new THREE.Mesh(new THREE.BoxGeometry(0.58, 3.1, 0.18), linkMat);
+    lowerBeamL.position.set(0, 1.55, -0.45);
+    lowerBeamL.castShadow = true;
+    const lowerBeamR = new THREE.Mesh(new THREE.BoxGeometry(0.58, 3.1, 0.18), linkMat);
+    lowerBeamR.position.set(0, 1.55, 0.45);
+    lowerBeamR.castShadow = true;
+    shoulderPivot.add(shoulderDrum, lowerBeamL, lowerBeamR);
+    basePivot.add(shoulderPivot);
+
+    // Elbow pitch pivot
+    const elbowPivot = new THREE.Group();
+    elbowPivot.position.set(0, 3.05, 0);
+    const elbowDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.15, 16), accentMat);
+    elbowDrum.rotation.x = Math.PI / 2;
+    const upperBeam = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.46, 0.48), linkMat);
+    upperBeam.position.set(1.3, 0, 0);
+    upperBeam.castShadow = true;
+    const wrist = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.56, 0.86), SHARED_MAT.darkChassis);
+    wrist.position.set(2.65, 0, 0);
+    elbowPivot.add(elbowDrum, upperBeam, wrist);
+    shoulderPivot.add(elbowPivot);
+
+    // Dual-jaw gripper
+    const jawL = new THREE.Group();
+    jawL.position.set(2.85, 0, -0.28);
+    const jawLMesh = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.24, 0.14), SHARED_MAT.silver);
+    jawLMesh.position.set(0.52, 0, 0);
+    jawL.add(jawLMesh);
+
+    const jawR = new THREE.Group();
+    jawR.position.set(2.85, 0, 0.28);
+    const jawRMesh = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.24, 0.14), SHARED_MAT.silver);
+    jawRMesh.position.set(0.52, 0, 0);
+    jawR.add(jawRMesh);
+
+    elbowPivot.add(jawL, jawR);
+    group.add(basePivot);
+
+    const initBase = Number(instance.params.base ?? 90);
+    const initShoulder = Number(instance.params.shoulder ?? 90);
+    const initElbow = Number(instance.params.elbow ?? 90);
+    const initGripper = Number(instance.params.gripper ?? 45);
+    const initRad = computeArmJointRadians({
+      base: initBase,
+      shoulder: initShoulder,
+      elbow: initElbow,
+      gripper: initGripper,
+    });
+    basePivot.rotation.y = initRad.baseYaw;
+    shoulderPivot.rotation.z = initRad.shoulderPitch;
+    elbowPivot.rotation.z = initRad.elbowPitch;
+    jawL.rotation.y = initRad.jawAngle;
+    jawR.rotation.y = -initRad.jawAngle;
+
+    anim.armPivots = {
+      base: basePivot,
+      shoulder: shoulderPivot,
+      elbow: elbowPivot,
+      jawL,
+      jawR,
+      physics: {
+        base: { angle: initBase, velocity: 0 },
+        shoulder: { angle: initShoulder, velocity: 0 },
+        elbow: { angle: initElbow, velocity: 0 },
+        gripper: { angle: initGripper, velocity: 0 },
+      },
+    };
   } else if (instance.type === "buzzer") {
     const topTex = getCachedCanvasTexture("buzzer-top", 128, 128, (ctx, cw, ch) => {
       ctx.fillStyle = "#252a36";
@@ -1416,12 +1805,50 @@ export function updatePartVisual(
     const mw = compState?.powerMw ?? 0;
     const heat = mw > 250 ? Math.min(1, (mw - 250) / 500) : 0;
     anim.resistorBodyMat.emissiveIntensity = heat * (0.8 + 0.2 * Math.sin(timeSec * 8));
-  } else if (instance.type === "servo-sg90" && anim.servoHorn) {
+  } else if ((instance.type === "servo-sg90" || instance.type === "servo-mg996r") && anim.servoHorn) {
     const targetAngle = sim?.servoAngles[instance.id] ?? Number(instance.params.angle ?? 90);
+    const maxDegPerSec = instance.type === "servo-mg996r" ? 340 : 500;
     const angle = anim.servoPhysics
-      ? stepServoPhysics(anim.servoPhysics, targetAngle, 500, dt)
+      ? stepServoPhysics(anim.servoPhysics, targetAngle, maxDegPerSec, dt)
       : targetAngle;
     anim.servoHorn.rotation.y = -((angle - 90) * Math.PI) / 180;
+  } else if (instance.type === "dc-motor-wheel" && anim.motorWheel) {
+    const rpm = sim?.motorSpeeds[instance.id] ?? 0;
+    if (rpm !== 0) {
+      anim.motorWheel.rotation.z -= rpm * ((Math.PI * 2) / 60) * dt;
+    }
+  } else if (instance.type === "l298n-driver") {
+    if (anim.l298nPowerLedMat) {
+      anim.l298nPowerLedMat.emissiveIntensity = compState?.powered ? 2.0 : 0.05;
+    }
+    if (anim.l298nEnaCap) anim.l298nEnaCap.visible = instance.params.enaJumper !== false;
+    if (anim.l298nEnbCap) anim.l298nEnbCap.visible = instance.params.enbJumper !== false;
+  } else if (instance.type === "pca9685-driver") {
+    if (anim.pcaPowerLedMat) {
+      anim.pcaPowerLedMat.emissiveIntensity = compState?.powered ? 1.8 : 0.05;
+    }
+  } else if (instance.type === "robot-arm-4dof" && anim.armPivots) {
+    if (anim.armPowerLedMat) {
+      anim.armPowerLedMat.emissiveIntensity = compState?.powered ? 1.8 : 0.05;
+    }
+    const target = sim?.armJoints[instance.id] ?? {
+      base: Number(instance.params.base ?? 90),
+      shoulder: Number(instance.params.shoulder ?? 90),
+      elbow: Number(instance.params.elbow ?? 90),
+      gripper: Number(instance.params.gripper ?? 45),
+    };
+    const p = anim.armPivots.physics;
+    const rad = computeArmJointRadians({
+      base: stepServoPhysics(p.base, target.base, 360, dt),
+      shoulder: stepServoPhysics(p.shoulder, target.shoulder, 360, dt),
+      elbow: stepServoPhysics(p.elbow, target.elbow, 360, dt),
+      gripper: stepServoPhysics(p.gripper, target.gripper, 420, dt),
+    });
+    anim.armPivots.base.rotation.y = rad.baseYaw;
+    anim.armPivots.shoulder.rotation.z = rad.shoulderPitch;
+    anim.armPivots.elbow.rotation.z = rad.elbowPitch;
+    anim.armPivots.jawL.rotation.y = rad.jawAngle;
+    anim.armPivots.jawR.rotation.y = -rad.jawAngle;
   } else if (instance.type === "buzzer" && anim.buzzerRings) {
     const freq = sim?.buzzerFreqHz[instance.id] ?? 0;
     const speed = freq > 0 ? Math.max(2.2, Math.min(5.5, freq / 500)) : 0;

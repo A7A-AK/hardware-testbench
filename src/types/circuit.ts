@@ -6,6 +6,11 @@ export type PartType =
   | "resistor"
   | "led"
   | "servo-sg90"
+  | "servo-mg996r"
+  | "dc-motor-wheel"
+  | "l298n-driver"
+  | "pca9685-driver"
+  | "robot-arm-4dof"
   | "buzzer"
   | "oled-ssd1306"
   | "push-button"
@@ -191,6 +196,13 @@ export interface BoardRuntimeStatus {
   warnings: SketchMessage[];
 }
 
+export interface ArmJointAngles {
+  base: number;
+  shoulder: number;
+  elbow: number;
+  gripper: number;
+}
+
 export interface SimulationSnapshot {
   running: boolean;
   elapsedMs: number;
@@ -202,6 +214,8 @@ export interface SimulationSnapshot {
   sensorDistances: Record<string, number>;
   supplyEnabled: Record<string, boolean>;
   servoAngles: Record<string, number>;
+  motorSpeeds: Record<string, number>;
+  armJoints: Record<string, ArmJointAngles>;
   buzzerFreqHz: Record<string, number>;
   oledBuffers: Record<string, Uint8Array>;
   pressedButtons: Record<string, boolean>;

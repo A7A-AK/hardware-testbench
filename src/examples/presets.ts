@@ -238,6 +238,112 @@ void loop() {
 }
 `;
 
+const UNO_ROBOT_CAR_SKETCH = `// 2WD Robot Car with L298N Dual H-Bridge Motor Driver
+const int ENA = 5;
+const int IN1 = 7;
+const int IN2 = 8;
+const int IN3 = 9;
+const int IN4 = 10;
+const int ENB = 6;
+
+void setMotors(int leftSpeed, int rightSpeed) {
+  digitalWrite(IN1, leftSpeed > 0 ? HIGH : LOW);
+  digitalWrite(IN2, leftSpeed < 0 ? HIGH : LOW);
+  analogWrite(ENA, abs(leftSpeed));
+
+  digitalWrite(IN3, rightSpeed > 0 ? HIGH : LOW);
+  digitalWrite(IN4, rightSpeed < 0 ? HIGH : LOW);
+  analogWrite(ENB, abs(rightSpeed));
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  Serial.println("2WD Robot Car ready");
+}
+
+void loop() {
+  Serial.println("Forward 100%");
+  setMotors(255, 255);
+  delay(1500);
+
+  Serial.println("Cruise 50%");
+  setMotors(128, 128);
+  delay(1200);
+
+  Serial.println("Spin Left");
+  setMotors(-180, 180);
+  delay(900);
+
+  Serial.println("Spin Right");
+  setMotors(180, -180);
+  delay(900);
+
+  Serial.println("Reverse");
+  setMotors(-200, -200);
+  delay(1200);
+
+  Serial.println("Stop");
+  setMotors(0, 0);
+  delay(800);
+}
+`;
+
+const UNO_ROBOT_ARM_SKETCH = `#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
+
+void setJoint(int ch, int deg) {
+  int us = map(constrain(deg, 0, 180), 0, 180, 500, 2500);
+  pwm.writeMicroseconds(ch, us);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pwm.begin();
+  pwm.setPWMFreq(50);
+  Serial.println("4-DOF Robotic Arm (PCA9685) ready");
+}
+
+void loop() {
+  Serial.println("Reach & Open Gripper");
+  setJoint(0, 40);
+  setJoint(1, 130);
+  setJoint(2, 120);
+  setJoint(3, 150);
+  delay(1200);
+
+  Serial.println("Grab Object");
+  setJoint(3, 25);
+  delay(800);
+
+  Serial.println("Lift & Swing Base");
+  setJoint(1, 75);
+  setJoint(2, 70);
+  setJoint(0, 145);
+  delay(1400);
+
+  Serial.println("Place & Release");
+  setJoint(1, 125);
+  setJoint(2, 115);
+  setJoint(3, 150);
+  delay(1000);
+
+  Serial.println("Home");
+  setJoint(0, 90);
+  setJoint(1, 90);
+  setJoint(2, 90);
+  setJoint(3, 45);
+  delay(1000);
+}
+`;
+
 export const PRESETS: PresetDefinition[] = [
   {
     id: "uno-servo-led",
@@ -579,6 +685,153 @@ export const PRESETS: PresetDefinition[] = [
         { id: "w4", from: "led1:CATHODE", to: "uno1:GND2", color: "#262930" },
         // DC supply shorted VCC to GND -> SHORT_CIRCUIT
         { id: "w5", from: "psu1:VCC", to: "psu1:GND", color: "#ef4444" },
+      ],
+    }),
+  },
+  {
+    id: "uno-robot-car",
+    name: "2WD Robot Car (L298N)",
+    description: "Arduino Uno + L298N Dual H-Bridge + 2x TT Geared Wheel Motors + 9V Supply cycling forward, PWM cruise, turns, and reverse.",
+    create: () => ({
+      version: 1,
+      name: "2WD Robot Car (L298N)",
+      parts: [
+        {
+          id: "uno1",
+          type: "arduino-uno",
+          label: "Uno R3",
+          x: -6.096,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true } as Params,
+          sketch: UNO_ROBOT_CAR_SKETCH,
+        },
+        {
+          id: "psu1",
+          type: "dc-supply",
+          label: "9V Battery",
+          x: -6.096,
+          z: 5.588,
+          rotationY: 0,
+          params: { voltage: 9, maxCurrentMa: 2000, enabled: true } as Params,
+          sketch: "",
+        },
+        {
+          id: "drv1",
+          type: "l298n-driver",
+          label: "L298N Driver",
+          x: 1.524,
+          z: 0,
+          rotationY: 0,
+          params: { enaJumper: false, enbJumper: false, reg5vEnabled: true } as Params,
+          sketch: "",
+        },
+        {
+          id: "motorL",
+          type: "dc-motor-wheel",
+          label: "Left Wheel",
+          x: 1.524,
+          z: -5.588,
+          rotationY: 0,
+          params: { resistanceOhms: 30, maxRpm: 200 } as Params,
+          sketch: "",
+        },
+        {
+          id: "motorR",
+          type: "dc-motor-wheel",
+          label: "Right Wheel",
+          x: 7.62,
+          z: 0,
+          rotationY: 0,
+          params: { resistanceOhms: 30, maxRpm: 200 } as Params,
+          sketch: "",
+        },
+      ],
+      wires: [
+        // 9V battery power + shared GND with Uno
+        { id: "w1", from: "psu1:VCC", to: "drv1:VS", color: "#ef4444" },
+        { id: "w2", from: "psu1:GND", to: "drv1:GND", color: "#262930" },
+        { id: "w3", from: "uno1:GND1", to: "drv1:GND", color: "#262930" },
+        // L298N logic + PWM control
+        { id: "w4", from: "uno1:D5", to: "drv1:ENA", color: "#a855f7" },
+        { id: "w5", from: "uno1:D7", to: "drv1:IN1", color: "#3b82f6" },
+        { id: "w6", from: "uno1:D8", to: "drv1:IN2", color: "#22c55e" },
+        { id: "w7", from: "uno1:D9", to: "drv1:IN3", color: "#eab308" },
+        { id: "w8", from: "uno1:D10", to: "drv1:IN4", color: "#f97316" },
+        { id: "w9", from: "uno1:D6", to: "drv1:ENB", color: "#e5e7eb" },
+        // Motor outputs
+        { id: "w10", from: "drv1:OUT1", to: "motorL:M+", color: "#ef4444" },
+        { id: "w11", from: "drv1:OUT2", to: "motorL:M-", color: "#3b82f6" },
+        { id: "w12", from: "drv1:OUT3", to: "motorR:M+", color: "#ef4444" },
+        { id: "w13", from: "drv1:OUT4", to: "motorR:M-", color: "#22c55e" },
+      ],
+    }),
+  },
+  {
+    id: "uno-robot-arm",
+    name: "4-DOF Robotic Arm (PCA9685)",
+    description: "Arduino Uno + PCA9685 I2C Servo Driver + 4-DOF Articulated Robotic Arm + 5V Supply running a pick-and-place routine.",
+    create: () => ({
+      version: 1,
+      name: "4-DOF Robotic Arm (PCA9685)",
+      parts: [
+        {
+          id: "uno1",
+          type: "arduino-uno",
+          label: "Uno R3",
+          x: -6.096,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true } as Params,
+          sketch: UNO_ROBOT_ARM_SKETCH,
+        },
+        {
+          id: "psu1",
+          type: "dc-supply",
+          label: "5V Servo PSU",
+          x: -6.096,
+          z: 5.588,
+          rotationY: 0,
+          params: { voltage: 5, maxCurrentMa: 2000, enabled: true } as Params,
+          sketch: "",
+        },
+        {
+          id: "pca1",
+          type: "pca9685-driver",
+          label: "PCA9685",
+          x: 1.016,
+          z: 4.572,
+          rotationY: 0,
+          params: { address: 64 } as Params,
+          sketch: "",
+        },
+        {
+          id: "arm1",
+          type: "robot-arm-4dof",
+          label: "4-DOF Arm",
+          x: 6.096,
+          z: -0.508,
+          rotationY: 0,
+          params: { base: 90, shoulder: 90, elbow: 90, gripper: 45 } as Params,
+          sketch: "",
+        },
+      ],
+      wires: [
+        // Uno -> PCA9685 I2C & logic power
+        { id: "w1", from: "uno1:5V", to: "pca1:VCC", color: "#ef4444" },
+        { id: "w2", from: "uno1:GND1", to: "pca1:GND", color: "#262930" },
+        { id: "w3", from: "uno1:A4", to: "pca1:SDA", color: "#3b82f6" },
+        { id: "w4", from: "uno1:A5", to: "pca1:SCL", color: "#a855f7" },
+        // External 5V servo rail -> PCA9685 V+/GND_V & 4-DOF Arm VCC/GND (common GND bonded via PCA9685)
+        { id: "w5", from: "psu1:VCC", to: "pca1:V+", color: "#ef4444" },
+        { id: "w6", from: "psu1:GND", to: "pca1:GND_V", color: "#262930" },
+        { id: "w7", from: "psu1:VCC", to: "arm1:VCC", color: "#ef4444" },
+        { id: "w8", from: "psu1:GND", to: "arm1:GND", color: "#262930" },
+        // PCA9685 PWM channels -> 4-DOF Arm joints
+        { id: "w9", from: "pca1:CH0", to: "arm1:BASE", color: "#22c55e" },
+        { id: "w10", from: "pca1:CH1", to: "arm1:SHOULDER", color: "#eab308" },
+        { id: "w11", from: "pca1:CH2", to: "arm1:ELBOW", color: "#f97316" },
+        { id: "w12", from: "pca1:CH3", to: "arm1:GRIPPER", color: "#3b82f6" },
       ],
     }),
   },

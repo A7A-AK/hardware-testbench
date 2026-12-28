@@ -13,6 +13,7 @@ const SUPPORTED_HEADERS = new Set([
   "Wire.h",
   "Adafruit_SSD1306.h",
   "Adafruit_GFX.h",
+  "Adafruit_PWMServoDriver.h",
   "DHT.h",
   "WiFi.h",
   "WebServer.h",
@@ -300,7 +301,30 @@ export function transpileIno(
   body = body.replace(/->/g, ".");
 
   // Hardware peripheral object instantiations
-  body = body.replace(/\bServo\s+(\w+)\s*;/g, "const $1 = __hw.createServo();");
+  body = body.replace(
+    /\bServo\s+(\w+)\s*\[\s*(\d+)\s*\]\s*;/g,
+    "const $1 = Array.from({ length: $2 }, () => __hw.createServo());"
+  );
+  body = body.replace(
+    /\bServo\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*;/g,
+    (_m, list: string) =>
+      list
+        .split(",")
+        .map((n) => `const ${n.trim()} = __hw.createServo();`)
+        .join(" ")
+  );
+  body = body.replace(
+    /\bAdafruit_PWMServoDriver\s+(\w+)\s*=\s*Adafruit_PWMServoDriver\s*\(([^)]*)\)\s*;/g,
+    "const $1 = __hw.createPCA9685($2);"
+  );
+  body = body.replace(
+    /\bAdafruit_PWMServoDriver\s+(\w+)\s*\(([^)]*)\)\s*;/g,
+    "const $1 = __hw.createPCA9685($2);"
+  );
+  body = body.replace(
+    /\bAdafruit_PWMServoDriver\s+(\w+)\s*;/g,
+    "const $1 = __hw.createPCA9685();"
+  );
   body = body.replace(/\bDHT\s+(\w+)\s*\(([^)]*)\)\s*;/g, "const $1 = __hw.createDHT($2);");
   body = body.replace(/\bAdafruit_SSD1306\s+(\w+)\s*\(([^)]*)\)\s*;/g, "const $1 = __hw.createSSD1306($2);");
   body = body.replace(/\bWebServer\s+(\w+)\s*\(([^)]*)\)\s*;/g, "const $1 = __hw.createWebServer($2);");

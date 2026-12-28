@@ -38,6 +38,9 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
   const ultrasonics = useMemo(() => parts.filter((p) => p.type === "hc-sr04"), [parts]);
   const dhts = useMemo(() => parts.filter((p) => p.type === "dht22"), [parts]);
   const buzzers = useMemo(() => parts.filter((p) => p.type === "buzzer"), [parts]);
+  const motors = useMemo(() => parts.filter((p) => p.type === "dc-motor-wheel"), [parts]);
+  const servos = useMemo(() => parts.filter((p) => p.type === "servo-sg90" || p.type === "servo-mg996r"), [parts]);
+  const arms = useMemo(() => parts.filter((p) => p.type === "robot-arm-4dof"), [parts]);
 
   const logs = useMemo(() => {
     const all = sim?.serialLogs ?? [];
@@ -90,6 +93,58 @@ export const MonitorTab: React.FC<MonitorTabProps> = ({
           )}
         </div>
       </div>
+
+      {motors.length > 0 && (
+        <div className="panel-card">
+          <div className="panel-title">DC Geared Motors</div>
+          {motors.map((m) => {
+            const rpm = sim?.motorSpeeds[m.id] ?? 0;
+            const st = sim?.electrical.componentStates[m.id];
+            const dir = rpm > 0 ? "FWD" : rpm < 0 ? "REV" : "STOP";
+            return (
+              <div key={m.id} className="row-between" style={{ fontSize: 12 }}>
+                <span>{m.label}</span>
+                <span className="mono muted">
+                  {dir} {Math.abs(rpm)} RPM · {(st?.vccVoltage ?? 0).toFixed(1)}V · {(st?.currentMa ?? 0).toFixed(0)}mA
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {(servos.length > 0 || arms.length > 0) && (
+        <div className="panel-card">
+          <div className="panel-title">Servos &amp; Robotic Arms</div>
+          {servos.map((sv) => {
+            const deg = sim?.servoAngles[sv.id] ?? Number(sv.params.angle ?? 90);
+            return (
+              <div key={sv.id} className="row-between" style={{ fontSize: 12 }}>
+                <span>{sv.label}</span>
+                <span className="mono">{deg}°</span>
+              </div>
+            );
+          })}
+          {arms.map((arm) => {
+            const j = sim?.armJoints[arm.id] ?? {
+              base: Number(arm.params.base ?? 90),
+              shoulder: Number(arm.params.shoulder ?? 90),
+              elbow: Number(arm.params.elbow ?? 90),
+              gripper: Number(arm.params.gripper ?? 45),
+            };
+            return (
+              <div key={arm.id} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 12 }}>
+                <div className="row-between">
+                  <span>{arm.label}</span>
+                  <span className="mono muted">
+                    B:{j.base}° S:{j.shoulder}° E:{j.elbow}° G:{j.gripper}°
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {buzzers.length > 0 && (
         <div className="panel-card">
