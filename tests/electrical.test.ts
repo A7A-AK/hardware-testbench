@@ -366,6 +366,30 @@ describe("DC nodal solver and ERC", () => {
     });
     expect(ungrounded.componentStates["m1"]?.currentMa ?? 0).toBe(0);
     expect(ungrounded.diagnostics.some((d) => d.code === "MISSING_GROUND")).toBe(true);
+
+    // 7. L298N onboard 5V regulator wired directly to ENA & IN1 (with jumper off) powers motor cleanly
+    const selfRegCar: CircuitProject = {
+      version: 1,
+      name: "L298NSelf5V",
+      parts: [
+        { id: "psu", type: "dc-supply", label: "9V Batt", x: -5, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 2000, enabled: true }, sketch: "" },
+        { id: "drv", type: "l298n-driver", label: "L298N", x: 5, z: 0, rotationY: 0, params: { enaJumper: false, enbJumper: false, reg5vEnabled: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Motor", x: 10, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "drv:VS", color: "#ef4444" },
+        { id: "w2", from: "psu:GND", to: "drv:GND", color: "#262930" },
+        { id: "w3", from: "drv:5V", to: "drv:ENA", color: "#ef4444" },
+        { id: "w4", from: "drv:5V", to: "drv:IN1", color: "#3b82f6" },
+        { id: "w5", from: "drv:GND", to: "drv:IN2", color: "#262930" },
+        { id: "w6", from: "drv:OUT1", to: "m1:M+", color: "#f97316" },
+        { id: "w7", from: "drv:OUT2", to: "m1:M-", color: "#eab308" },
+      ],
+    };
+    const selfReg = evaluateCircuit(selfRegCar);
+    expect(selfReg.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect((selfReg.pinVoltages["drv:OUT1"] ?? 0) - (selfReg.pinVoltages["drv:OUT2"] ?? 0)).toBeCloseTo(7.6, 1);
+    expect(selfReg.componentStates["m1"]?.currentMa ?? 0).toBeGreaterThan(200);
   });
 
   test("validates MG996R, PCA9685 I2C pins, and 4-DOF arm voltage bounds", () => {

@@ -161,6 +161,10 @@ function getCachedCanvasTexture(
   return tex;
 }
 
+export function pcbSurfaceColor(hasTexture: boolean, fallbackHex: number): number {
+  return hasTexture ? 0xffffff : fallbackHex;
+}
+
 export function computeArmJointRadians(angles: ArmJointAngles): {
   baseYaw: number;
   shoulderPitch: number;
@@ -1243,7 +1247,11 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     });
     const pcb = new THREE.Mesh(
       new THREE.BoxGeometry(4.3, 0.22, 4.3),
-      new THREE.MeshStandardMaterial({ ...(pcbTex ? { map: pcbTex } : {}), color: 0xdc2626, roughness: 0.45 })
+      new THREE.MeshStandardMaterial({
+        ...(pcbTex ? { map: pcbTex } : {}),
+        color: pcbSurfaceColor(Boolean(pcbTex), 0xdc2626),
+        roughness: 0.45,
+      })
     );
     pcb.position.y = 0.14;
     pcb.castShadow = true;
@@ -1325,7 +1333,11 @@ export function buildPartMesh(instance: PartInstance): PartMeshHandle {
     });
     const pcb = new THREE.Mesh(
       new THREE.BoxGeometry(6.2, 0.2, 2.5),
-      new THREE.MeshStandardMaterial({ ...(pcbTex ? { map: pcbTex } : {}), color: 0x2563eb, roughness: 0.42 })
+      new THREE.MeshStandardMaterial({
+        ...(pcbTex ? { map: pcbTex } : {}),
+        color: pcbSurfaceColor(Boolean(pcbTex), 0x2563eb),
+        roughness: 0.42,
+      })
     );
     pcb.position.y = 0.14;
     pcb.castShadow = true;

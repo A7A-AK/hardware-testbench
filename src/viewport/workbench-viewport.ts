@@ -48,6 +48,13 @@ export interface WireStartInfo {
   label: string;
 }
 
+export function isValidPinEndpoint(parts: PartInstance[], key: string): boolean {
+  const { partId, pinId } = parsePinKey(key);
+  if (!partId || !pinId) return false;
+  const part = parts.find((p) => p.id === partId);
+  return Boolean(part && getPinDef(part.type, pinId));
+}
+
 export function findNearestPinCandidate<T extends { screenX: number; screenY: number }>(
   tapX: number,
   tapY: number,
@@ -520,6 +527,11 @@ export class WorkbenchViewport {
     const isInitialLoad = this.project === null || this.project.name !== project.name;
     this.project = project;
     this.electrical = electrical;
+
+    // Clear pending wire start if the project changed or its source part/pin was removed
+    if (this.wireStartPinKey && (isInitialLoad || !isValidPinEndpoint(project.parts, this.wireStartPinKey))) {
+      this.cancelWire();
+    }
 
     const nextIds = new Set(project.parts.map((p) => p.id));
     let structureChanged = false;

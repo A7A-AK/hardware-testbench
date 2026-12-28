@@ -13,6 +13,7 @@ import type {
 } from "../types/circuit";
 import { snapToGrid } from "../viewport/meshes";
 import {
+  isValidPinEndpoint,
   WorkbenchViewport,
   type HoverPinInfo,
   type InteractionMode,
@@ -202,6 +203,9 @@ export const App: React.FC = () => {
 
   const handleCreateWire = useCallback((from: string, to: string, color: string) => {
     setProject((prev) => {
+      if (from === to || !isValidPinEndpoint(prev.parts, from) || !isValidPinEndpoint(prev.parts, to)) {
+        return prev;
+      }
       const exists = prev.wires.some(
         (w) => (w.from === from && w.to === to) || (w.from === to && w.to === from)
       );
@@ -396,6 +400,7 @@ export const App: React.FC = () => {
   // Actions
   const handleSelectPreset = (id: string) => {
     if (running) runner.stop();
+    viewportRef.current?.cancelWire();
     setPresetId(id);
     const next = id === "empty" ? createEmptyProject() : getPresetById(id);
     setProject(next);
@@ -443,6 +448,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleDeletePart = useCallback((id: string) => {
+    viewportRef.current?.cancelWire();
     setProject((prev) => ({
       ...prev,
       parts: prev.parts.filter((p) => p.id !== id),
@@ -491,6 +497,7 @@ export const App: React.FC = () => {
       return;
     }
     if (running) runner.stop();
+    viewportRef.current?.cancelWire();
     setProject(parsed.project);
     setSim(null);
     setSelectedPartId(null);

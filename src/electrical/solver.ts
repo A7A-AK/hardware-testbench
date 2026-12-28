@@ -743,8 +743,10 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
     }
   }
 
-  // Pass 3: Evaluate active L298N H-bridge motor drivers from pass2 node voltages
+  // Pass 3a: Activate L298N onboard 5V regulators first so wires from drv:5V -> ENA/ENB/IN1-4 resolve cleanly
   const driverSources: VoltageSourceSpec[] = [];
+  const reg5vSources: VoltageSourceSpec[] = [];
+  const poweredL298ns: Array<{ part: PartInstance; vsDiff: number; gndNet: string; gndV: number; gndDom: string }> = [];
   const driverVsNets = new Map<string, string>();
   const existingPowerNets = new Set(pass2Pre.sources.filter((s) => s.kind === "power").map((s) => s.posNet));
 
@@ -770,11 +772,11 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
     const vsDiff = vsV - gndV;
     if (vsDiff < 4.5) continue;
     driverVsNets.set(part.id, vsNet);
+    poweredL298ns.push({ part, vsDiff, gndNet, gndV, gndDom });
 
-    // Onboard 5V regulator output (active when VS >= 6.8V and reg5vEnabled)
     const reg5vNet = graph.pinToNet.get(pinKey(part.id, "5V"))!;
     if (part.params.reg5vEnabled !== false && vsDiff >= 6.8 && !existingPowerNets.has(reg5vNet)) {
-      driverSources.push({
+      const regSrc: VoltageSourceSpec = {
         id: `${part.id}:5V`,
         label: `${part.label} 5V Reg`,
         kind: "driver",
@@ -784,15 +786,30 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
         gndNet,
         voltage: 5.0,
         sourceResistanceOhms: 0,
-      });
+      };
+      reg5vSources.push(regSrc);
+      driverSources.push(regSrc);
     }
+  }
+
+  // Re-solve logic nodes if any L298N 5V regulator is active so drv:5V -> ENA/IN1-4 works
+  const logicPass =
+    reg5vSources.length > 0
+      ? solvePass(graph, [...pass2Pre.sources, ...reg5vSources], pass2Pre.resistors, pass2Pre.leds, clampShorts)
+      : pass2;
+
+  // Pass 3b: Evaluate L298N H-bridge outputs from resolved logic nodes
+  for (const { part, vsDiff, gndNet } of poweredL298ns) {
+    const gndV = logicPass.netVoltages.get(gndNet) ?? 0;
+    const gndDom = logicPass.netGroundDomain.get(gndNet);
+    if (!gndDom) continue;
 
     const readLogicHigh = (pinId: string): boolean => {
       const n = graph.pinToNet.get(pinKey(part.id, pinId));
       if (!n) return false;
-      const dom = pass2.netGroundDomain.get(n);
+      const dom = logicPass.netGroundDomain.get(n);
       if (!dom || dom !== gndDom) return false;
-      const v = pass2.netVoltages.get(n);
+      const v = logicPass.netVoltages.get(n);
       return v !== null && v !== undefined && v - gndV >= 2.0;
     };
 
@@ -801,22 +818,23 @@ export function solveCircuitDC(project: CircuitProject, options: SolveOptions = 
       if (!n) return 0;
       const pinsOnNet = graph.netToPins.get(n) ?? [];
       if (pinsOnNet.length <= 1) return jumperOn ? 1.0 : 0.0;
-      const dom = pass2.netGroundDomain.get(n);
+      const dom = logicPass.netGroundDomain.get(n);
       if (!dom || dom !== gndDom) return 0;
-      // Prefer exact GPIO PWM duty when driven by an MCU OUTPUT pin (supports 3.3V ESP32 & 5V Uno equally)
+      // Prefer exact GPIO PWM duty when driven by a powered MCU OUTPUT pin (supports 3.3V ESP32 & 5V Uno equally)
       if (options.boardPinStates) {
         for (const pk of pinsOnNet) {
           const idx = pk.indexOf(":");
           if (idx <= 0) continue;
           const bId = pk.slice(0, idx);
           const pId = pk.slice(idx + 1);
+          if (!boardPowerInfo.get(bId)?.powered) continue;
           const st = options.boardPinStates[bId]?.[pId];
-          if (st?.mode === "OUTPUT") {
+          if (st?.mode === "OUTPUT" && Number.isFinite(st.pwmDuty)) {
             return Math.max(0, Math.min(1, st.pwmDuty));
           }
         }
       }
-      const v = pass2.netVoltages.get(n);
+      const v = logicPass.netVoltages.get(n);
       return v !== null && v !== undefined && v - gndV >= 2.0 ? 1.0 : 0.0;
     };
 
