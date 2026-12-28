@@ -268,4 +268,186 @@ describe("Arduino transpiler and SimulationRunner", () => {
     expect(runner.getSnapshot().electrical.componentStates["psu"]?.powered).toBe(false);
     runner.stop();
   });
+
+  test("supports multi-Servo declarations, Servo arrays, writeMicroseconds, and drives MG996R & 4-DOF arm", async () => {
+    const proj: CircuitProject = {
+      version: 1,
+      name: "DirectArm",
+      parts: [
+        {
+          id: "u1",
+          type: "arduino-uno",
+          label: "Uno",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            #include <Servo.h>
+            Servo base, shoulder;
+            Servo joints[2];
+            Servo claw;
+            void setup() {
+              base.attach(3);
+              shoulder.attach(5);
+              joints[0].attach(6);
+              joints[1].attach(9);
+              claw.attach(10);
+              base.write(120);
+              shoulder.writeMicroseconds(1500);
+              joints[0].write(45);
+              joints[1].write(160);
+              claw.write(30);
+            }
+            void loop() { delay(100); }
+          `,
+        },
+        { id: "arm1", type: "robot-arm-4dof", label: "Arm", x: 6, z: 0, rotationY: 0, params: { base: 90, shoulder: 90, elbow: 90, gripper: 45 }, sketch: "" },
+        { id: "mg1", type: "servo-mg996r", label: "MG996R", x: 6, z: 5, rotationY: 0, params: { angle: 90 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "u1:5V", to: "arm1:VCC", color: "#ef4444" },
+        { id: "w2", from: "u1:GND1", to: "arm1:GND", color: "#262930" },
+        { id: "w3", from: "u1:D3", to: "arm1:BASE", color: "#3b82f6" },
+        { id: "w4", from: "u1:D5", to: "arm1:SHOULDER", color: "#22c55e" },
+        { id: "w5", from: "u1:D6", to: "arm1:ELBOW", color: "#eab308" },
+        { id: "w6", from: "u1:D9", to: "arm1:GRIPPER", color: "#a855f7" },
+        { id: "w7", from: "u1:5V", to: "mg1:VCC", color: "#ef4444" },
+        { id: "w8", from: "u1:GND1", to: "mg1:GND", color: "#262930" },
+        { id: "w9", from: "u1:D10", to: "mg1:SIG", color: "#f97316" },
+      ],
+    };
+    const runner = new SimulationRunner();
+    const res = runner.start(proj);
+    expect(res.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    const snap = runner.getSnapshot();
+    expect(snap.armJoints["arm1"]).toEqual({ base: 120, shoulder: 90, elbow: 45, gripper: 160 });
+    expect(snap.servoAngles["mg1"]).toBe(30);
+    runner.stop();
+  });
+
+  test("drives PCA9685 channels via Adafruit_PWMServoDriver, clamps out-of-range ticks, and ignores unpowered targets", async () => {
+    const makeProj = (powerPca: boolean): CircuitProject => ({
+      version: 1,
+      name: "PcaArm",
+      parts: [
+        {
+          id: "u1",
+          type: "arduino-uno",
+          label: "Uno",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            #include <Wire.h>
+            #include <Adafruit_PWMServoDriver.h>
+            Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
+            void setup() {
+              pwm.begin();
+              pwm.setPWMFreq(50);
+              pwm.setPWM(0, 0, 307);
+              pwm.writeMicroseconds(1, 2500);
+              pwm.setPWM(2, 0, 9999);
+              pwm.setPWM(3, 0, 0);
+              pwm.writeMicroseconds(4, 1000);
+            }
+            void loop() { delay(100); }
+          `,
+        },
+        { id: "pca1", type: "pca9685-driver", label: "PCA9685", x: 5, z: 0, rotationY: 0, params: { address: 64 }, sketch: "" },
+        { id: "arm1", type: "robot-arm-4dof", label: "Arm", x: 10, z: 0, rotationY: 0, params: { base: 90, shoulder: 90, elbow: 90, gripper: 45 }, sketch: "" },
+        { id: "mg1", type: "servo-mg996r", label: "MG996R", x: 10, z: 5, rotationY: 0, params: { angle: 90 }, sketch: "" },
+      ],
+      wires: [
+        ...(powerPca ? [{ id: "w1", from: "u1:5V", to: "pca1:VCC", color: "#ef4444" }] : []),
+        { id: "w2", from: "u1:GND1", to: "pca1:GND", color: "#262930" },
+        { id: "w3", from: "u1:A4", to: "pca1:SDA", color: "#3b82f6" },
+        { id: "w4", from: "u1:A5", to: "pca1:SCL", color: "#a855f7" },
+        { id: "w5", from: "u1:5V", to: "arm1:VCC", color: "#ef4444" },
+        { id: "w6", from: "u1:GND1", to: "arm1:GND", color: "#262930" },
+        { id: "w7", from: "pca1:CH0", to: "arm1:BASE", color: "#22c55e" },
+        { id: "w8", from: "pca1:CH1", to: "arm1:SHOULDER", color: "#eab308" },
+        { id: "w9", from: "pca1:CH2", to: "arm1:ELBOW", color: "#f97316" },
+        { id: "w10", from: "pca1:CH3", to: "arm1:GRIPPER", color: "#3b82f6" },
+        { id: "w11", from: "u1:5V", to: "mg1:VCC", color: "#ef4444" },
+        { id: "w12", from: "u1:GND1", to: "mg1:GND", color: "#262930" },
+        { id: "w13", from: "pca1:CH4", to: "mg1:SIG", color: "#22c55e" },
+      ],
+    });
+
+    const runner = new SimulationRunner();
+    expect(runner.start(makeProj(true)).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    const snap = runner.getSnapshot();
+    expect(snap.armJoints["arm1"]?.base).toBeGreaterThanOrEqual(88);
+    expect(snap.armJoints["arm1"]?.base).toBeLessThanOrEqual(92);
+    expect(snap.armJoints["arm1"]?.shoulder).toBe(180);
+    expect(snap.armJoints["arm1"]?.elbow).toBe(180);
+    expect(snap.armJoints["arm1"]?.gripper).toBe(0);
+    expect(snap.servoAngles["mg1"]).toBe(45);
+    runner.stop();
+
+    // Unpowered PCA9685 -> arm & servo stay at default angles
+    expect(runner.start(makeProj(false)).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    const unpowSnap = runner.getSnapshot();
+    expect(unpowSnap.armJoints["arm1"]).toEqual({ base: 90, shoulder: 90, elbow: 90, gripper: 45 });
+    expect(unpowSnap.servoAngles["mg1"]).toBe(90);
+    runner.stop();
+  });
+
+  test("computes signed motorSpeeds RPM when Arduino Uno drives L298N forward and reverse", async () => {
+    const makeMotorProj = (in1: string, in2: string): CircuitProject => ({
+      version: 1,
+      name: "MotorSpin",
+      parts: [
+        {
+          id: "u1",
+          type: "arduino-uno",
+          label: "Uno",
+          x: 0,
+          z: 0,
+          rotationY: 0,
+          params: { usbPowered: true },
+          sketch: `
+            void setup() {
+              pinMode(5, OUTPUT);
+              pinMode(7, OUTPUT);
+              pinMode(8, OUTPUT);
+              analogWrite(5, 255);
+              digitalWrite(7, ${in1});
+              digitalWrite(8, ${in2});
+            }
+            void loop() { delay(100); }
+          `,
+        },
+        { id: "psu", type: "dc-supply", label: "9V", x: -5, z: 0, rotationY: 0, params: { voltage: 9, maxCurrentMa: 2000, enabled: true }, sketch: "" },
+        { id: "drv", type: "l298n-driver", label: "L298N", x: 5, z: 0, rotationY: 0, params: { enaJumper: true, enbJumper: true, reg5vEnabled: true }, sketch: "" },
+        { id: "m1", type: "dc-motor-wheel", label: "Motor", x: 10, z: 0, rotationY: 0, params: { resistanceOhms: 30, maxRpm: 200 }, sketch: "" },
+      ],
+      wires: [
+        { id: "w1", from: "psu:VCC", to: "drv:VS", color: "#ef4444" },
+        { id: "w2", from: "psu:GND", to: "drv:GND", color: "#262930" },
+        { id: "w3", from: "u1:GND1", to: "drv:GND", color: "#262930" },
+        { id: "w4", from: "u1:D5", to: "drv:ENA", color: "#a855f7" },
+        { id: "w5", from: "u1:D7", to: "drv:IN1", color: "#3b82f6" },
+        { id: "w6", from: "u1:D8", to: "drv:IN2", color: "#22c55e" },
+        { id: "w7", from: "drv:OUT1", to: "m1:M+", color: "#f97316" },
+        { id: "w8", from: "drv:OUT2", to: "m1:M-", color: "#eab308" },
+      ],
+    });
+
+    const runner = new SimulationRunner();
+    expect(runner.start(makeMotorProj("HIGH", "LOW")).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(runner.getSnapshot().motorSpeeds["m1"] ?? 0).toBeGreaterThan(150);
+    runner.stop();
+
+    expect(runner.start(makeMotorProj("LOW", "HIGH")).ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(runner.getSnapshot().motorSpeeds["m1"] ?? 0).toBeLessThan(-150);
+    runner.stop();
+  });
 });
